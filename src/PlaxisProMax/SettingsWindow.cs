@@ -37,6 +37,7 @@ internal sealed class SettingsWindow : Window
         var port = new TextBox { Text = s.InputPort.ToString(System.Globalization.CultureInfo.InvariantCulture), Width = 90 };
         var password = new PasswordBox { Password = s.ServerPassword, Width = 200, MinHeight = 30, Padding = new Thickness(6, 4, 6, 4), VerticalContentAlignment = VerticalAlignment.Center };
         var python = new TextBox { Text = s.PlaxisPython };
+        var plaxisLicence = new ComboBox { ItemsSource = new[] { "Not sure" }.Concat(Modeller.LicenceNeeds.Levels).ToList(), SelectedIndex = Array.IndexOf(Modeller.LicenceNeeds.Levels, Modeller.LicenceNeeds.Normal(s.PlaxisLicence)) + 1, Width = 220 };
         var model = new ComboBox { IsEditable = true, ItemsSource = new[] { "", "sonnet", "opus", "haiku", "fable" }, Text = s.ChatModel };
         var timeout = new TextBox { Text = s.CallTimeoutSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture), Width = 90 };
 
@@ -154,6 +155,7 @@ internal sealed class SettingsWindow : Window
             if (int.TryParse(port.Text, out var p) && p is > 0 and < 65536) fresh.InputPort = p;
             fresh.ServerPassword = password.Password;
             fresh.PlaxisPython = python.Text.Trim();
+            fresh.PlaxisLicence = plaxisLicence.SelectedIndex > 0 ? Modeller.LicenceNeeds.Levels[plaxisLicence.SelectedIndex - 1] : "";
             fresh.ChatModel = model.Text.Trim();
             if (int.TryParse(timeout.Text, out var t) && t is >= 10 and <= 3600) fresh.CallTimeoutSeconds = t;
             fresh.AutoUpdate = autoUpdate.IsChecked == true;
@@ -206,6 +208,7 @@ internal sealed class SettingsWindow : Window
         Field("Remote scripting port (Plaxis Input)", port);
         Field("Remote scripting password", password, "Only needed when Plaxis ProMax is started outside Plaxis; from Plaxis's Expert menu it is passed on.");
         Field("Plaxis's Python", python, "Empty: found by itself (Bentley's PLAXIS Python Distribution).");
+        Field("Your Plaxis licence", plaxisLicence, "A model that needs more is warned about before a run. Remote scripting, which Plaxis ProMax works through, is listed by Bentley under Geotechnical SELECT.");
         Field("Time limit per call, seconds (a calculation has its own)", timeout);
         Section("Crew");
         Field("A new chat is", chatType);

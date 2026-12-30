@@ -127,6 +127,9 @@ public sealed class PlaxisRun
         return run;
     }
 
+    /// <summary>A run that has ended, for the checks of what follows one: they have no Plaxis.</summary>
+    internal static PlaxisRun Ended(string? results, string? error = null) => new() { State = error is null ? "done" : "failed", ResultsPath = results, Error = error };
+
     /// <summary>Stops the run: Plaxis is closed, so the licence is given back.</summary>
     public void Stop()
     {

@@ -9,7 +9,11 @@ namespace PlaxisProMax.Mcp;
 public enum ApprovalAnswer { Deny, Allow, AllowRestOfTask, DontAskAgain }
 
 /// <summary>One approval card: the tool in plain words, the one-line reason, and the details folded away (the code, the commands).</summary>
-public sealed record ApprovalRequest(string Tool, string Title, string Reason, string Details, bool CanSilence);
+public sealed record ApprovalRequest(string Tool, string Title, string Reason, string Details, bool CanSilence)
+{
+    /// <summary>The chat that asks (JobBoard.ChatKey), so its own window shows the card. "" for the main window.</summary>
+    public string Chat { get; init; } = "";
+}
 
 /// <summary>Shows an approval card and waits for the answer. The window implements it; it must never block its own UI thread.</summary>
 public interface IApprovalAsker
@@ -30,7 +34,10 @@ internal sealed class ChatMcp : IDisposable
     private readonly ToolContext _context;
     private readonly IApprovalAsker _asker;
     private readonly McpHttpServer _server;
-    private volatile bool _taskApproved;
+    private readonly HashSet<string> _approved = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _names = new(StringComparer.Ordinal);
+    private readonly UndoAll _undo = new(() => Modeller.Studio.Server.Session);
+    private readonly ChangeTurns _turns = new(chat => ChatJobs.Boards.For(chat, "") is { Board.OpenCount: > 0 });
 
     public ChatMcp(ToolRegistry registry, ToolContext context, IApprovalAsker asker, string version)
     {
@@ -50,10 +57,44 @@ internal sealed class ChatMcp : IDisposable
     }
 
     /// <summary>A new user message: "Allow the rest of this task" no longer covers what follows.</summary>
-    public void NewTask() => _taskApproved = false;
+    public void NewTask(string chat = "", string name = "", string asked = "")
+    {
+        lock (_approved) { _approved.Remove(chat); _names[chat] = name; }
+        _undo.NewTask(chat, name, asked);
+    }
+
+    /// <summary>The chat's answer started or ended: while it works, no other chat changes the project once it has.</summary>
+    public void Busy(string chat, bool busy) => _turns.Busy(chat, busy);
+
+    /// <summary>What Undo all would take back for this chat, or null.</summary>
+    public UndoAll.Job? CanUndoAll(string chat) => _undo.Offer(chat);
+
+    /// <summary>Undo all, pressed in the chat's window.</summary>
+    public async Task<ToolResult> UndoAllAsync(string chat, CancellationToken ct)
+    {
+        if (_turns.Take(chat) is { } writer) return ToolResult.Error($"The chat \"{NameOf(writer)}\" is changing the project now. Try again when it has finished.");
+        var result = await _undo.RunAsync(_context.Link, chat, ct).ConfigureAwait(false);
+        ActivityLog.Write(ProjectName(), "undo_all", true, new Dictionary<string, JsonElement>(), !result.IsError, result.Text, 0);
+        return result;
+    }
+
+    private string NameOf(string chat)
+    {
+        lock (_approved) return _names.TryGetValue(chat, out var n) && n.Length > 0 ? n : "another chat";
+    }
+
+    private bool Approved(string chat) { lock (_approved) return _approved.Contains(chat); }
+
+    /// <summary>The chat behind a call: its own key, or for a job the chat it works for.</summary>
+    private static string ChatOf(string? jobKey) =>
+        jobKey is null ? ChatJobs.Shown : JobBoard.IsChatKey(jobKey) ? jobKey : ChatJobs.Boards.ChatOf(jobKey) is { Length: > 0 } chat ? chat : ChatJobs.Shown;
+
+    /// <summary>A call that changes the project in Plaxis, or the model in the Modeller.</summary>
+    private static bool ChangesModel(IPlaxisTool tool, string name, IReadOnlyDictionary<string, JsonElement> args) =>
+        UndoAll.IsModeller(name) || Changes(tool, name, args) && (tool is WorkerTool or RunPlaxisCodeTool or UndoTool || name is RunRecipeTool.ToolName or RedoStepsTool.ToolName);
 
     /// <summary>The user ran a brief: that approves the task, so its steps don't ask again (what always asks still does).</summary>
-    public void ApproveTask() => _taskApproved = true;
+    public void ApproveTask(string chat = "") { lock (_approved) _approved.Add(chat); }
 
     /// <summary>Sent to Claude Code at initialize: what is kept, so every chat sees the kept code (Sketch ProMax bug 128).</summary>
     private string Instructions()
@@ -107,7 +148,7 @@ internal sealed class ChatMcp : IDisposable
         {
             if (isJob && Changes(tool, name, args) && ChatJobs.IsCheck(jobKey!))
                 return new McpResult("This job only reads (it checks work, or reads before a plan is approved), so this change was not made. Report what you found instead.", true);
-            return await RunAsync(session, tool, name, args, context, settings, facts, isJob ? jobKey : null, ct).ConfigureAwait(false);
+            return await RunAsync(session, tool, name, args, context, settings, facts, isJob ? jobKey : null, ChatOf(jobKey), ct).ConfigureAwait(false);
         }
         finally { if (isJob) JobPause.Exit(jobKey!); }
     }
@@ -117,15 +158,20 @@ internal sealed class ChatMcp : IDisposable
 
     /// <summary>The approval card (when the policy asks), a job's turn at Plaxis, the call itself, and the activity log.</summary>
     private async Task<McpResult> RunAsync(McpSession session, IPlaxisTool tool, string name, Dictionary<string, JsonElement> args, ToolContext context,
-        AgentSettings settings, ApprovalFacts facts, string? jobKey, CancellationToken ct)
+        AgentSettings settings, ApprovalFacts facts, string? jobKey, string chat, CancellationToken ct)
     {
+        // One chat at a time changes the project; the others read meanwhile. Before the card, so nobody allows a step that then doesn't run.
+        var model = ChangesModel(tool, name, args);
+        if (model && _turns.Take(chat) is { } writer)
+            return new McpResult($"Not run: the chat \"{NameOf(writer)}\" is changing this project now, and two chats changing it at once would undo each other's work. " +
+                                 "Reading is fine. Do the part that only reads, then tell the user that the change waits until that chat has finished.", true);
         var remembered = (ICollection<string>?)settings.NoAskTools ?? [];
         var changes = Changes(tool, name, args);
         var decision = ApprovalPolicy.Decide(name, changes, false, args, true, facts, settings.Approvals, remembered,
-            _taskApproved, Probe, [OutputFolder]);
+            Approved(chat), Probe, [OutputFolder]);
         // An autopilot works with nobody at the computer: the user approved the goal and a backup was saved first, so the
         // change is allowed and kept in the run's log for its report.
-        if (decision.Ask && Autopilot.Unattended)
+        if (decision.Ask && Autopilot.Unattended && chat == ChatJobs.Shown)
         {
             Autopilot.Log(AutopilotEntry.Allowed, $"{ApprovalPolicy.Friendly(name)}: {Autopilot.Allows(decision.Reason).Why}");
         }
@@ -140,13 +186,13 @@ internal sealed class ChatMcp : IDisposable
         {
             // A job's card says whose it is ("Job 2: Soil layers").
             var title = jobKey is null ? ApprovalPolicy.Friendly(name) : $"{ChatJobs.AskerName(jobKey)}: {ApprovalPolicy.Friendly(name)}";
-            var answer = await _asker.AskAsync(new ApprovalRequest(name, title, decision.Reason, Details(name, args), decision.CanSilence), ct).ConfigureAwait(false);
+            var answer = await _asker.AskAsync(new ApprovalRequest(name, title, decision.Reason, Details(name, args), decision.CanSilence) { Chat = chat }, ct).ConfigureAwait(false);
             switch (answer)
             {
                 case ApprovalAnswer.Deny:
                     return new McpResult("The user declined this step. Ask what they want instead; don't try it another way.", true);
                 case ApprovalAnswer.AllowRestOfTask:
-                    _taskApproved = true;
+                    ApproveTask(chat);
                     break;
                 case ApprovalAnswer.DontAskAgain when decision.CanSilence:
                     var s = AgentSettings.Load();
@@ -159,7 +205,7 @@ internal sealed class ChatMcp : IDisposable
         // A job's call to Plaxis takes its turn (Plaxis runs one command at a time): its card shows it waiting, then
         // reading or applying; thinking again when the call ends.
         JobTurns.Ticket? turn = null;
-        var plaxis = tool is WorkerTool or RunPlaxisCodeTool;
+        var plaxis = tool is WorkerTool or RunPlaxisCodeTool or UndoTool;
         if (jobKey is not null && plaxis)
         {
             turn = JobTurns.Shared.Enter(jobKey, name);
@@ -184,7 +230,12 @@ internal sealed class ChatMcp : IDisposable
         McpResult reply;
         try
         {
-            var result = await tool.ExecuteAsync(context, new ToolArgs(args), ct).ConfigureAwait(false);
+            var all = name == UndoTool.ToolName && UndoTool.All(args);
+            var marks = model && !all && !SavesOnly(name) && name != "save_project";
+            if (marks) await _undo.BeforeAsync(context.Link, chat, name, ct).ConfigureAwait(false);
+            ToolResult result;
+            try { result = all ? await _undo.RunAsync(context.Link, chat, ct).ConfigureAwait(false) : await tool.ExecuteAsync(context, new ToolArgs(args), ct).ConfigureAwait(false); }
+            finally { if (marks) _undo.Changed(chat, name); }
             reply = new McpResult(result.Text, result.IsError, result.PngImage is { } png ? Convert.ToBase64String(png) : null);
         }
         catch (ArgumentException ex) { reply = new McpResult(ex.Message, true); }

@@ -119,7 +119,7 @@ internal sealed partial class ChatWindow
             AutomationProperties.SetName(_typePill, "Chat type: " + ChatTypes.Label(type));
             AutomationProperties.SetHelpText(_typePill, (string)_typePill.ToolTip);
         }
-        if (_sample) return;
+        if (_sample || _extra) return;
         ChatJobs.ChatModel = model;
         ChatJobs.ChatEffort = effort;
     }
@@ -212,6 +212,11 @@ internal sealed partial class ChatWindow
         type = ChatTypes.Parse(type);
         if (type == ChatTypes.Of(_conversation)) return;
         var jobsOpen = _crew?.Board.Snapshot().Any(j => j.Open) == true;
+        if (_extra)
+        {
+            Note("This window has a Simple chat. The coordinator and its workers are in the main window.");
+            return;
+        }
         if (ChatTypes.WhyNotSwitch(jobsOpen, _busy) is { } why)
         {
             Note(why);

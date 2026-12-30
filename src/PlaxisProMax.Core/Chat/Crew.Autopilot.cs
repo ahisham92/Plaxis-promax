@@ -43,7 +43,7 @@ internal sealed partial class Crew
     private void ShowAutopilot()
     {
         var on = Run is { Active: true } && !_stopped;
-        Autopilot.Here = on;
+        if (_main) Autopilot.Here = on;
         if (on) _autoClock ??= Every(TimeSpan.FromSeconds(30), AutopilotTick);
         else
         {

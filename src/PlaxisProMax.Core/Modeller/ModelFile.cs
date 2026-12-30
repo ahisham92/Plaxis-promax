@@ -15,7 +15,26 @@ namespace PlaxisProMax.Modeller;
 public static class ModelFile
 {
     public const string Format = "ppm";
-    public const int Version = 1;
+
+    /// <summary>
+    /// 2 since 0.7.0. A model is saved as 1 while it uses only what version 1 had, so an older Plaxis ProMax still opens
+    /// it, and as 2 when it doesn't: the older one then says to update, instead of leaving a tunnel or an earthquake out.
+    /// </summary>
+    public const int Version = 2;
+
+    private static readonly HashSet<string> NewTypes = ["tunnel", "drain", "well", "hinge", "surfdisp"];
+    private static readonly HashSet<string> NewSoils = ["Soft soil creep", "Jointed rock", "Hoek-Brown"];
+    private static readonly string[] NewInPhase = ["materials", "water_in", "contraction", "settings", "design", "dynamic"];
+    private static readonly string[] NewInSoil = ["Mp", "Einc", "cinc", "Suinc", "rayleighA", "rayleighB", "OCR", "POP"];
+
+    /// <summary>The version a model needs to be read whole.</summary>
+    internal static int VersionOf(JsonObject m)
+    {
+        IEnumerable<JsonObject> Items(string k) => (m[k] as JsonArray)?.OfType<JsonObject>() ?? [];
+        return Items("structures").Any(s => NewTypes.Contains(s["type"]?.ToString() ?? "") || s["multiplier"] is not null || s["ux"] is not null || s["uy"] is not null)
+            || Items("materials").Any(s => NewSoils.Contains(s["model"]?.ToString() ?? "") || NewInSoil.Any(k => s[k] is not null))
+            || Items("phases").Any(p => p["calc"]?.ToString() == "Dynamic" || NewInPhase.Any(k => p[k] is not null)) ? 2 : 1;
+    }
 
     internal static string? FolderOverride { get; set; }
 
@@ -52,6 +71,7 @@ public static class ModelFile
     public static void Save(JsonObject model, string path)
     {
         Validate(model);
+        model["version"] = VersionOf(model);
         var folder = Path.GetDirectoryName(Path.GetFullPath(path));
         if (!string.IsNullOrEmpty(folder)) Directory.CreateDirectory(folder);
         Settings.SafeFile.Write(path, model.ToJsonString(Indented));
@@ -98,7 +118,7 @@ public static class ModelFile
         var d3 = product == "3D";
         return new JsonObject
         {
-            ["format"] = Format, ["version"] = Version, ["title"] = title, ["product"] = d3 ? "3D" : "2D", ["model"] = "plane strain", ["elements"] = 15,
+            ["format"] = Format, ["version"] = 1, ["title"] = title, ["product"] = d3 ? "3D" : "2D", ["model"] = "plane strain", ["elements"] = 15,
             ["units"] = new JsonObject { ["length"] = "m", ["force"] = "kN", ["time"] = "day" },
             ["contour"] = d3 ? new JsonObject { ["xmin"] = 0, ["xmax"] = 50, ["ymin"] = 0, ["ymax"] = 50, ["zmin"] = -25 } : new JsonObject { ["xmin"] = 0, ["xmax"] = 50, ["ymin"] = -25, ["ymax"] = 0 },
             ["materials"] = new JsonArray(), ["boreholes"] = new JsonArray(), ["structures"] = new JsonArray(), ["waterlevels"] = new JsonArray(),

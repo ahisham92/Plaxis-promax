@@ -89,16 +89,22 @@ const API = location.protocol.startsWith("http") && !/offline/.test(location.sea
 let model = null, filePath = null, rev = 0, dirty = false, samples = {};
 const ui = { mode: "soil", tool: "select", sel: null, phase: null, view: "3d", snap: true, grid: true, labels: true, level: 0,
   draft: [], cursor: null, mesh: null, messages: [], plaxis: null, run: null, leftTab: "model" };
+// The selected object is ui.sel; Shift or Ctrl and a click adds more to it (ui.more). Setting ui.sel starts anew.
+{ let one = null; ui.more = new Set(); Object.defineProperty(ui, "sel", { get: () => one, set: (v) => { one = v; ui.more.clear(); } }); }
+const isSel = (id) => ui.sel === id || ui.more.has(id);
+const selected = () => [ui.sel, ...ui.more].filter((id) => id && struct(id));
+function pickMore(id) { if (!ui.sel) ui.sel = id; else if (ui.sel === id) { const rest = [...ui.more]; ui.sel = rest.shift() || null; rest.forEach((r) => ui.more.add(r)); } else ui.more.has(id) ? ui.more.delete(id) : ui.more.add(id); }
 const undoStack = [], redoStack = [];
 const KIND_NAMES = { plate: "Plate", anchor: "Node-to-node anchor", fixedanchor: "Fixed-end anchor", geogrid: "Geogrid", embedded: "Embedded beam", interface: "Interface",
-  polygon: "Soil polygon", lineload: "Line load", pointload: "Point load", surfaceload: "Surface load", linedisp: "Line displacement" };
+  polygon: "Soil polygon", lineload: "Line load", pointload: "Point load", surfaceload: "Surface load", linedisp: "Prescribed displacement", surfdisp: "Prescribed displacement",
+  tunnel: "Tunnel", drain: "Drain", well: "Well", hinge: "Hinge" };
 const MAT_KINDS = { soil: "Soil and interfaces", plate: "Plates", anchor: "Anchors", geogrid: "Geogrids", embedded: "Embedded beams" };
-const MAT_FOR = { plate: "plate", anchor: "anchor", fixedanchor: "anchor", geogrid: "geogrid", embedded: "embedded", polygon: "soil" };
-const CALCS = ["K0 procedure", "Gravity loading", "Plastic", "Consolidation", "Safety", "Fully coupled"];
+const MAT_FOR = { plate: "plate", anchor: "anchor", fixedanchor: "anchor", geogrid: "geogrid", embedded: "embedded", polygon: "soil", tunnel: "plate" };
+const CALCS = ["K0 procedure", "Gravity loading", "Plastic", "Consolidation", "Safety", "Fully coupled", "Dynamic"];
 const COARSE = ["Very coarse", "Coarse", "Medium", "Fine", "Very fine"];
 const MESH_F = { "Very coarse": 0.12, "Coarse": 0.08, "Medium": 0.06, "Fine": 0.04, "Very fine": 0.03 };
 const SOIL_COLOURS = ["#E8C872", "#C9A66B", "#8FA9B8", "#D9A441", "#A3B86C", "#B98E6E", "#9DB4C9", "#C7B28A", "#7FA88B", "#D6B4A0"];
-const STRUCT_COLOURS = { plate: "#2F5597", anchor: "#7C3AED", fixedanchor: "#7C3AED", geogrid: "#B7791F", embedded: "#0F766E", interface: "#64748B", lineload: "#DC2626", pointload: "#DC2626", surfaceload: "#DC2626", linedisp: "#0EA5E9", polygon: "#475569" };
+const STRUCT_COLOURS = { plate: "#2F5597", anchor: "#7C3AED", fixedanchor: "#7C3AED", geogrid: "#B7791F", embedded: "#0F766E", interface: "#64748B", lineload: "#DC2626", pointload: "#DC2626", surfaceload: "#DC2626", linedisp: "#0EA5E9", surfdisp: "#0EA5E9", polygon: "#475569", tunnel: "#2F5597", drain: "#0284C7", well: "#0369A1", hinge: "#B45309" };
 const is3D = () => model && model.product === "3D";
 let uidN = 1;
 function uid(prefix) { const ids = new Set(allIds()); let id; do { id = prefix + (uidN++); } while (ids.has(id)); return id; }
@@ -143,7 +149,8 @@ async function poll() {
     const j = await api("model?rev=" + rev);
     if (j.model && j.rev !== rev && !pushing) {
       rev = j.rev; filePath = j.path || filePath;
-      if (JSON.stringify(j.model) !== JSON.stringify(model)) { pushUndo(); model = j.model; normalise(); ui.mesh = null; renderAll(); toast("The model was changed from the chat."); }
+      const bare = (m) => JSON.stringify({ ...m, version: 0 }); // saving stamps the version: that is no change
+      if (!model || bare(j.model) !== bare(model)) { pushUndo(); model = j.model; normalise(); ui.mesh = null; renderAll(); toast("The model was changed from the chat."); }
     }
     if (j.dirty != null) { dirty = j.dirty; title(); }
   } catch (e) { }
@@ -212,12 +219,25 @@ function activeIn(id, phaseId) {
   }
   const s = struct(id);
   if (s && s.type === "polygon") return true;
+  if (String(id).endsWith("/soil")) return true;
   if (String(id).startsWith("layer")) return true;
   return false;
 }
 function waterIn(phaseId) {
   let p = phaseOf(phaseId); const seen = new Set();
   while (p && !seen.has(p.id)) { seen.add(p.id); if (p.water) return p.water; p = phaseOf(p.parent); }
+  return null;
+}
+/** A value a phase keeps per object (materials, water_in, contraction), following the phases it starts from. */
+function keptIn(key, id, phaseId) {
+  let p = phaseOf(phaseId); const seen = new Set();
+  while (p && !seen.has(p.id)) { seen.add(p.id); if (p[key] && p[key][id] != null) return p[key][id]; p = phaseOf(p.parent); }
+  return null;
+}
+const materialIn = (id, own) => (ui.mode === "stages" && keptIn("materials", id, ui.phase)) || own;
+function designIn(phaseId) {
+  let p = phaseOf(phaseId); const seen = new Set();
+  while (p && !seen.has(p.id)) { seen.add(p.id); if (p.design != null) return p.design || null; p = phaseOf(p.parent); }
   return null;
 }
 function loadIn(id, phaseId) {
@@ -275,7 +295,7 @@ function draw2D(ctx) {
   ctx.fillRect(v2.X(c.xmin), v2.Y(b[3]), (c.xmax - c.xmin) * v2.s, (b[3] - b[1]) * v2.s);
   // Soil layers
   for (const L of layerPolygons()) {
-    const m = mat(L.material);
+    const m = mat(materialIn(L.id, L.material));
     const on = !stages || activeIn(L.id, ui.phase);
     let fill = m ? m.colour : "#cbd5e1";
     if (dim) fill = PP.mix(fill, PP.isDark() ? "#2b2f36" : "#ffffff", 0.55);
@@ -289,10 +309,15 @@ function draw2D(ctx) {
     const on = !stages || activeIn(s.id, ui.phase);
     polyPath(ctx, s.points);
     if (stages && !on) { ctx.fillStyle = canvasBg; ctx.fill(); ctx.fillStyle = hatch(ctx, PP.isDark() ? "rgba(255,255,255,.12)" : "rgba(15,23,42,.10)"); ctx.fill(); }
-    else if (s.material && mat(s.material)) { ctx.fillStyle = dim ? PP.mix(mat(s.material).colour, "#ffffff", .5) : mat(s.material).colour; ctx.fill(); }
+    else if (mat(materialIn(s.id, s.material))) { const m = mat(materialIn(s.id, s.material)); ctx.fillStyle = dim ? PP.mix(m.colour, "#ffffff", .5) : m.colour; ctx.fill(); }
     else if (!stages) { ctx.fillStyle = "rgba(71,85,105,.07)"; ctx.fill(); }
     ctx.setLineDash(stages ? [] : [6, 4]); ctx.strokeStyle = PP.isDark() ? "#cbd5e1" : "#334155"; ctx.lineWidth = 1.2; ctx.stroke(); ctx.setLineDash([]);
-    if (ui.sel === s.id) { ctx.strokeStyle = PP.css("--sel"); ctx.lineWidth = 3; ctx.stroke(); }
+    if (isSel(s.id)) { ctx.strokeStyle = PP.css("--sel"); ctx.lineWidth = 3; ctx.stroke(); }
+  }
+  if (stages) for (const s of model.structures.filter((q) => q.type === "tunnel")) {
+    const fill = !activeIn(s.id + "/soil", ui.phase) ? canvasBg : (mat(keptIn("materials", s.id + "/soil", ui.phase)) || {}).colour;
+    if (!fill) continue;
+    ctx.beginPath(); ctx.arc(v2.X(s.points[0][0]), v2.Y(s.points[0][1]), s.radius * v2.s, 0, 7); ctx.fillStyle = fill; ctx.fill();
   }
   // Mesh preview
   if (mode === "mesh" && ui.mesh) {
@@ -355,7 +380,7 @@ function drawWater2D(ctx) {
 }
 
 function drawStruct2D(ctx, s, on) {
-  const sel = ui.sel === s.id, col = sel ? PP.css("--sel") : STRUCT_COLOURS[s.type] || "#334155";
+  const sel = isSel(s.id), col = sel ? PP.css("--sel") : STRUCT_COLOURS[s.type] || "#334155";
   const P = s.points.map((p) => [v2.X(p[0]), v2.Y(p[1])]);
   ctx.save();
   if (!on) { ctx.globalAlpha *= 0.32; }
@@ -373,11 +398,39 @@ function drawStruct2D(ctx, s, on) {
       const ex = x + Math.cos(a) * L, ey = y - Math.sin(a) * L; ctx.beginPath(); ctx.moveTo(ex - Math.sin(a) * 7, ey - Math.cos(a) * 7); ctx.lineTo(ex + Math.sin(a) * 7, ey + Math.cos(a) * 7); ctx.lineWidth = 3; ctx.stroke();
       ctx.beginPath(); ctx.arc(x, y, 3.2, 0, 7); ctx.fill(); break;
     }
+    case "tunnel": {
+      const [x, y] = P[0], R = (s.radius || 0) * v2.s;
+      if (s.interfaces) { ctx.save(); ctx.strokeStyle = sel ? col : "#64748B"; ctx.lineWidth = 1.2; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.arc(x, y, R + 5, 0, 7); ctx.stroke(); ctx.restore(); }
+      ctx.lineWidth = sel ? 6 : 4.5; ctx.beginPath(); ctx.arc(x, y, R, 0, 7); ctx.stroke();
+      ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x - 6, y); ctx.lineTo(x + 6, y); ctx.moveTo(x, y - 6); ctx.lineTo(x, y + 6); ctx.stroke();
+      if (ui.labels) label(ctx, s.name, x, y - 16, "center", col);
+      break;
+    }
+    case "drain": line(sel ? 4 : 2.6, [2, 5]); nodes(); if (ui.labels) label(ctx, s.name + (s.head != null ? "  h " + fmt(s.head, 2) + " m" : ""), (P[0][0] + P[1][0]) / 2, (P[0][1] + P[1][1]) / 2 - 14, "center", col); break;
+    case "well": {
+      line(sel ? 4 : 2.6); const [x, y] = P[0][1] < P[1][1] ? P[0] : P[1], out = s.behaviour !== "infiltration";
+      ctx.lineWidth = 2; out ? arrow(ctx, x, y - 2, x, y - 24, 8) : arrow(ctx, x, y - 24, x, y - 2, 8);
+      if (ui.labels) label(ctx, s.name + "  " + fmt(s.Q, 2) + " m³/day/m", x + 8, y - 20, "left", col); break;
+    }
+    case "hinge": { const [x, y] = P[0]; ctx.beginPath(); ctx.arc(x, y, sel ? 8 : 6, 0, 7); ctx.fillStyle = PP.isDark() ? "#1f2328" : "#fff"; ctx.fill(); ctx.lineWidth = 2.4; ctx.stroke(); break; }
     case "geogrid": line(sel ? 4.5 : 3.2); ctx.strokeStyle = PP.isDark() ? "#1f2328" : "#fff"; line(1, [2, 3]); break;
     case "embedded": line(sel ? 4 : 3, [10, 3, 2, 3]); nodes(); break;
     case "interface": { ctx.save(); const [dx, dy] = perp(P), k = s.side === "negative" ? -1 : 1; ctx.translate(dx * 4 * k, dy * 4 * k); line(1.6, [4, 3]); ctx.restore(); line(0.8); break; }
-    case "lineload": case "linedisp": {
-      const q = s.type === "linedisp" ? -1 : (on && ui.mode === "stages" ? (loadIn(s.id, ui.phase) || s).qy ?? s.qy : s.qy) ?? -10;
+    case "linedisp": {
+      const n = Math.max(2, Math.round(Math.hypot(P[1][0] - P[0][0], P[1][1] - P[0][1]) / 40));
+      ctx.lineWidth = 1.6;
+      for (let i = 0; i <= n; i++) {
+        const t = i / n, x = P[0][0] + (P[1][0] - P[0][0]) * t, y = P[0][1] + (P[1][1] - P[0][1]) * t;
+        if (s.ux) arrow(ctx, x, y, x + 20 * Math.sign(s.ux), y);
+        if (s.uy) arrow(ctx, x, y, x, y - 20 * Math.sign(s.uy));
+        if (s.ux === 0 && s.uy === 0) { ctx.beginPath(); ctx.moveTo(x - 4, y + 4); ctx.lineTo(x + 4, y - 4); ctx.stroke(); }
+      }
+      line(sel ? 4 : 2.4);
+      if (ui.labels) label(ctx, s.name + (s.multiplier ? "  (time curve)" : ""), (P[0][0] + P[1][0]) / 2, (P[0][1] + P[1][1]) / 2 - 16, "center", col);
+      break;
+    }
+    case "lineload": {
+      const q = (on && ui.mode === "stages" ? (loadIn(s.id, ui.phase) || s).qy ?? s.qy : s.qy) ?? -10;
       const dir = (q || -1) < 0 ? 1 : -1, n = Math.max(2, Math.round(Math.hypot(P[1][0] - P[0][0], P[1][1] - P[0][1]) / 18));
       ctx.lineWidth = 1.6;
       ctx.beginPath(); ctx.moveTo(P[0][0], P[0][1] - 22 * dir); ctx.lineTo(P[1][0], P[1][1] - 22 * dir); ctx.stroke();
@@ -406,17 +459,17 @@ function drawPlan(ctx) {
   ctx.fillRect(v2.X(c.xmin), v2.Y(c.ymax), (c.xmax - c.xmin) * v2.s, (c.ymax - c.ymin) * v2.s);
   ctx.strokeStyle = PP.isDark() ? "#e2e8f0" : "#0f172a"; ctx.lineWidth = 1.6; ctx.strokeRect(v2.X(c.xmin), v2.Y(c.ymax), (c.xmax - c.xmin) * v2.s, (c.ymax - c.ymin) * v2.s);
   for (const s of model.structures) {
-    const on = !stages || activeIn(s.id, ui.phase), sel = ui.sel === s.id, col = sel ? PP.css("--sel") : STRUCT_COLOURS[s.type];
+    const on = !stages || activeIn(s.id, ui.phase), sel = isSel(s.id), col = sel ? PP.css("--sel") : STRUCT_COLOURS[s.type];
     ctx.save(); if (!on) ctx.globalAlpha = 0.3;
     ctx.strokeStyle = col; ctx.fillStyle = col;
-    if (s.type === "polygon" || s.type === "surfaceload") {
+    if (s.type === "polygon" || s.type === "surfaceload" || s.type === "surfdisp") {
       polyPath(ctx, s.points);
       if (s.type === "surfaceload") { ctx.fillStyle = hatch(ctx, "rgba(220,38,38,.45)"); ctx.fill(); }
       else if (stages && !on) { ctx.fillStyle = PP.css("--canvas"); ctx.globalAlpha = 1; ctx.fill(); }
       else { ctx.fillStyle = "rgba(71,85,105,.10)"; ctx.fill(); }
       ctx.setLineDash(s.type === "polygon" && !stages ? [6, 4] : []); ctx.lineWidth = sel ? 3 : 1.4; ctx.stroke(); ctx.setLineDash([]);
-      if (ui.labels) { const cx = s.points.reduce((a, p) => a + p[0], 0) / s.points.length, cy = s.points.reduce((a, p) => a + p[1], 0) / s.points.length; label(ctx, s.name + (s.type === "polygon" ? `  z ${fmt(s.points[0][2] ?? 0, 2)} … ${fmt((s.points[0][2] ?? 0) - (s.depth || 0), 2)}` : `  ${fmt(s.qz, 2)} kN/m²`), v2.X(cx), v2.Y(cy), "center", col); }
-    } else if (s.type === "embedded") {
+      if (ui.labels) { const cx = s.points.reduce((a, p) => a + p[0], 0) / s.points.length, cy = s.points.reduce((a, p) => a + p[1], 0) / s.points.length; label(ctx, s.name + (s.type === "polygon" ? `  z ${fmt(s.points[0][2] ?? 0, 2)} … ${fmt((s.points[0][2] ?? 0) - (s.depth || 0), 2)}` : s.type === "surfdisp" ? "" : `  ${fmt(s.qz, 2)} kN/m²`), v2.X(cx), v2.Y(cy), "center", col); }
+    } else if (s.type === "embedded" || s.type === "well") {
       const [x, y] = s.points[0]; ctx.beginPath(); ctx.arc(v2.X(x), v2.Y(y), sel ? 7 : 5.5, 0, 7); ctx.fill(); ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.stroke();
     } else if (s.points.length) {
       ctx.lineWidth = s.type === "plate" ? (sel ? 6 : 4.5) : 2.2; ctx.setLineDash(s.type === "anchor" ? [7, 4] : []);
@@ -455,7 +508,7 @@ function draw3D() {
     boxFaces(c.xmin, c.xmax, c.ymin, c.ymax, c.zmin ?? -20, 0, "#cbd5e1", 0.12, "contour");
   }
   for (const s of model.structures) {
-    const on = !stages || activeIn(s.id, ui.phase), sel = ui.sel === s.id;
+    const on = !stages || activeIn(s.id, ui.phase), sel = isSel(s.id);
     const col = sel ? "#f59e0b" : STRUCT_COLOURS[s.type];
     if (s.type === "polygon") {
       if (ui.mode === "soil") continue;
@@ -474,8 +527,10 @@ function draw3D() {
       if (s.points.length === 2) { const [a, b] = s.points, d = s.depth || 10; quad = [a, b, [b[0], b[1], b[2] - d], [a[0], a[1], a[2] - d]]; }
       if (on) faces.push({ p: quad, colour: sel ? "#f59e0b" : "#4a6fa5", alpha: 0.92, tag: s.id, edge: true, struct: true });
       else lines.push({ p: [...quad, quad[0]], colour: "#94a3b8", width: 1, dash: [4, 3] });
-    } else if (s.type === "embedded" || s.type === "anchor") {
+    } else if (["embedded", "anchor", "well"].includes(s.type)) {
       lines.push({ p: s.points, colour: on ? col : "#94a3b8", width: on ? (sel ? 6 : 4.5) : 1.5, dash: on ? null : [4, 3], cap: true });
+    } else if (s.type === "surfdisp") {
+      faces.push({ p: s.points.map((p) => [p[0], p[1], (p[2] ?? 0) + 0.05]), colour: "#0ea5e9", alpha: on ? 0.4 : 0.12, tag: s.id, edge: true });
     } else if (s.type === "surfaceload") {
       if (on) {
         faces.push({ p: s.points.map((p) => [p[0], p[1], (p[2] ?? 0) + 0.05]), colour: "#ef4444", alpha: 0.35, tag: s.id, edge: true });
@@ -527,6 +582,8 @@ function drawDraft(ctx) {
   label(ctx, `Δx ${fmt(last[0] - prev[0], 2)}  Δy ${fmt(last[1] - prev[1], 2)}  L ${fmt(Math.hypot(last[0] - prev[0], last[1] - prev[1]), 2)} m`, v2.X(last[0]) + 14, v2.Y(last[1]) + 16);
 }
 
+const tunnelRing = (s) => { const n = clamp(s.segments || 24, 8, 72); return Array.from({ length: n + 1 }, (_, i) => [s.points[0][0] + s.radius * Math.cos(2 * Math.PI * i / n), s.points[0][1] + s.radius * Math.sin(2 * Math.PI * i / n)]); };
+
 // ---- Mesh preview --------------------------------------------------------------------------------------------------
 function meshPreview() {
   if (is3D()) { ui.mesh = null; return; }
@@ -543,9 +600,9 @@ function meshPreview() {
   for (const L of layerPolygons()) for (let i = 0; i < L.poly.length / 2 - 1; i++) along(L.poly[i], L.poly[i + 1], edge);
   for (const s of model.structures) {
     const step = edge * (refine[s.id] || (s.type === "plate" ? 0.6 : s.type === "polygon" ? 1 : 0.8));
-    const P = s.type === "polygon" ? [...s.points, s.points[0]] : s.points;
+    const P = s.type === "polygon" ? [...s.points, s.points[0]] : s.type === "tunnel" ? tunnelRing(s) : s.points;
     for (let i = 0; i < P.length - 1; i++) along(P[i], P[i + 1], step);
-    if (["plate", "anchor", "geogrid", "embedded"].includes(s.type)) fine.push([P, step * 1.6]);
+    if (["plate", "anchor", "geogrid", "embedded", "tunnel"].includes(s.type)) fine.push([P, step * 1.6]);
   }
   // Interior: points no closer than the local element size (finer near structures), so the elements grade smoothly.
   const nearStep = (x, y) => { let st = base; for (const [P, f] of fine) for (let i = 0; i < P.length - 1; i++) { const d = PP.segDist(x, y, P[i][0], P[i][1], P[i + 1][0], P[i + 1][1]); st = Math.min(st, f + d * 0.35); } return st; };
@@ -590,16 +647,18 @@ function hitTest(x, y) {
   const tol = 7 / v2.s;
   if (is3D()) {
     for (const s of [...model.structures].reverse()) {
-      if (s.type === "embedded") { if (Math.hypot(s.points[0][0] - x, s.points[0][1] - y) < tol * 1.3) return s.id; continue; }
-      if (s.type === "polygon" || s.type === "surfaceload") { if (PP.inside(s.points, x, y)) return s.id; continue; }
+      if (s.type === "embedded" || s.type === "well") { if (Math.hypot(s.points[0][0] - x, s.points[0][1] - y) < tol * 1.3) return s.id; continue; }
+      if (["polygon", "surfaceload", "surfdisp"].includes(s.type)) { if (PP.inside(s.points, x, y)) return s.id; continue; }
       for (let i = 0; i < s.points.length - 1; i++) if (PP.segDist(x, y, s.points[i][0], s.points[i][1], s.points[i + 1][0], s.points[i + 1][1]) < tol) return s.id;
     }
     for (const h of model.boreholes) if (Math.hypot(h.x - x, (h.y || 0) - y) < tol * 1.3) return h.id;
     return null;
   }
   if (ui.mode !== "soil") {
-    for (const s of [...model.structures].reverse()) {
+    // Small things on top of long ones first: a hinge or a point load sits on the end of a plate.
+    for (const s of [...model.structures].reverse().sort((a, b) => (a.points.length > 1) - (b.points.length > 1) || (a.type === "tunnel") - (b.type === "tunnel"))) {
       if (s.type === "polygon") continue;
+      if (s.type === "tunnel") { const d = Math.hypot(s.points[0][0] - x, s.points[0][1] - y); if (Math.abs(d - s.radius) < tol) return s.id; if (d < s.radius) return ui.mode === "stages" ? s.id + "/soil" : s.id; continue; }
       if (s.points.length === 1) { if (Math.hypot(s.points[0][0] - x, s.points[0][1] - y) < tol * 1.5) return s.id; continue; }
       for (let i = 0; i < s.points.length - 1; i++) if (PP.segDist(x, y, s.points[i][0], s.points[i][1], s.points[i + 1][0], s.points[i + 1][1]) < tol) return s.id;
       if (s.type === "lineload") { const dy = 22 / v2.s * ((s.qy ?? -1) < 0 ? 1 : -1); if (PP.segDist(x, y, s.points[0][0], s.points[0][1] + dy, s.points[1][0], s.points[1][1] + dy) < tol) return s.id; }
@@ -616,8 +675,8 @@ const TOOLS = {
   soil: [["select", "Select", "select"], ["borehole", "Borehole", "borehole"]],
   structures: [["select", "Select", "select"], ["polygon", "Soil polygon", "polygon"], ["rect", "Rectangle", "rect"], ["plate", "Plate", "plate"], ["anchor", "Anchor", "anchor"],
     ["fixedanchor", "Fixed anchor", "fixed"], ["geogrid", "Geogrid", "geogrid"], ["embedded", "Embedded", "embedded"], ["interface", "Interface", "interface"],
-    ["lineload", "Line load", "lineload"], ["pointload", "Point load", "pointload"]],
-  structures3D: [["select", "Select", "select"], ["rect", "Soil volume", "rect"], ["plate", "Wall plate", "plate"], ["embedded", "Embedded pile", "embedded"], ["anchor", "Anchor", "anchor"], ["surfaceload", "Surface load", "surfaceload"]],
+    ["lineload", "Line load", "lineload"], ["pointload", "Point load", "pointload"], ["tunnel", "Tunnel", "tunnel"], ["hinge", "Hinge", "hinge"], ["drain", "Drain", "drain"], ["well", "Well", "well"], ["linedisp", "Prescribed displacement", "linedisp"]],
+  structures3D: [["select", "Select", "select"], ["rect", "Soil volume", "rect"], ["plate", "Wall plate", "plate"], ["embedded", "Embedded pile", "embedded"], ["anchor", "Anchor", "anchor"], ["surfaceload", "Surface load", "surfaceload"], ["well", "Well", "well"], ["surfdisp", "Prescribed displacement", "linedisp"]],
   mesh: [["select", "Select", "select"]],
   flow: [["select", "Select", "select"], ["water", "Water level", "water"]],
   stages: [["select", "Toggle", "select"]],
@@ -628,8 +687,11 @@ const TOOL_HINTS = {
   fixedanchor: "Click the point the anchor holds.", geogrid: "Click the two ends.", embedded: is3D ? "Click the two ends." : "Click the two ends.",
   interface: "Click the two ends.", lineload: "Click the two ends of the load.", pointload: "Click where the load acts.",
   water: "Click the points of the water level from left to right. Press Enter to finish.", surfaceload: "Click two opposite corners of the loaded area.",
+  tunnel: "Click the centre of the tunnel, then a point on its lining.", hinge: "Click the point where two plates meet.", drain: "Click the two ends of the drain.",
+  well: "Click the two ends of the well screen.", linedisp: "Click the two ends of the line that is moved or held.", surfdisp: "Click two opposite corners of the area that is moved or held.",
 };
-function setTool(t) { ui.tool = t; ui.draft = []; $("#hint").textContent = TOOL_HINTS[t] || (ui.mode === "stages" ? "Click an object to switch it on or off in " + (phaseOf(ui.phase) || {}).name + "." : ""); renderRibbon(); draw(); }
+function hint() { $("#hint").textContent = TOOL_HINTS[ui.tool] || (ui.mode === "stages" ? "Click an object to switch it on or off in " + (phaseOf(ui.phase) || {}).name + "." : ""); }
+function setTool(t) { ui.tool = t; ui.draft = []; hint(); renderRibbon(); draw(); }
 
 cv.addEventListener("mousemove", (e) => {
   if (using3D() || !model) return;
@@ -645,21 +707,24 @@ cv.addEventListener("click", (e) => {
   const p = worldAt(e);
   const t = ui.tool;
   if (t === "select") {
-    const id = hitTest(p[0], p[1]);
-    if (ui.mode === "stages" && id && (struct(id) || String(id).startsWith("layer"))) { toggleActive(id); ui.sel = id; renderAll(); return; }
+    const id = hitTest(...(() => { const r = cv.getBoundingClientRect(); return v2.toWorld(e.clientX - r.left, e.clientY - r.top); })());
+    if ((e.shiftKey || e.ctrlKey || e.metaKey) && id && struct(id)) { pickMore(id); renderAll(); return; }
+    if (ui.mode === "stages" && id && (struct(id) || String(id).startsWith("layer") || String(id).endsWith("/soil"))) { if (!(struct(id) && struct(id).type === "hinge")) toggleActive(id); ui.sel = id; renderAll(); return; }
     ui.sel = id; renderAll(); return;
   }
   const P3 = (q) => is3D() ? [q[0], q[1], +ui.level] : q;
   if (t === "borehole") { addBorehole(p[0], is3D() ? p[1] : 0); return; }
+  if (t === "hinge") { addHinge(p); return; }
   if (t === "pointload" || t === "fixedanchor") { addStruct(t, [P3(p)]); return; }
   ui.draft.push(p);
-  const two = ["plate", "anchor", "geogrid", "embedded", "interface", "lineload"].includes(t);
-  if (two && ui.draft.length === 2) { const pts = ui.draft.map(P3); ui.draft = []; if (is3D() && t === "embedded") { addStruct(t, [pts[0], [pts[0][0], pts[0][1], pts[0][2] - 15]]); } else addStruct(t, pts); return; }
-  if ((t === "rect" || t === "surfaceload") && ui.draft.length === 2) {
+  const two = ["plate", "anchor", "geogrid", "embedded", "interface", "lineload", "drain", "well", "linedisp"].includes(t);
+  if (t === "tunnel" && ui.draft.length === 2) { const [c, r] = ui.draft; ui.draft = []; const R = +Math.hypot(r[0] - c[0], r[1] - c[1]).toFixed(3); if (R > 0) addStruct("tunnel", [c], { radius: R }); return; }
+  if (two && ui.draft.length === 2) { const pts = ui.draft.map(P3); ui.draft = []; if (is3D() && (t === "embedded" || t === "well")) { addStruct(t, [pts[0], [pts[0][0], pts[0][1], pts[0][2] - 15]]); } else addStruct(t, pts); return; }
+  if ((t === "rect" || t === "surfaceload" || t === "surfdisp") && ui.draft.length === 2) {
     const [a, b] = ui.draft; ui.draft = [];
     if (Math.abs(a[0] - b[0]) < 1e-6 || Math.abs(a[1] - b[1]) < 1e-6) return;
     const x0 = Math.min(a[0], b[0]), x1 = Math.max(a[0], b[0]), y0 = Math.min(a[1], b[1]), y1 = Math.max(a[1], b[1]);
-    addStruct(t === "rect" ? "polygon" : "surfaceload", [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(P3)); return;
+    addStruct(t === "rect" ? "polygon" : t, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(P3)); return;
   }
   if (t === "polygon" && ui.draft.length > 3) { const f = ui.draft[0], l = ui.draft[ui.draft.length - 1]; if (Math.hypot(f[0] - l[0], f[1] - l[1]) < 1e-6) { ui.draft.pop(); finishDraft(); return; } }
   draw();
@@ -682,6 +747,7 @@ document.addEventListener("keydown", (e) => {
   else if (k === "escape") { if (ui.draft.length) { ui.draft = []; draw(); } else setTool("select"); }
   else if (k === "enter") finishDraft();
   else if (k === "delete") deleteSel();
+  else if ((e.ctrlKey || e.metaKey) && k === "d") { e.preventDefault(); if (selected().length) copyDialog("copy"); }
   else if (k === "f") fit();
 });
 
@@ -699,13 +765,24 @@ function addBorehole(x, y) {
   });
   layersDialog(ui.sel);
 }
-function addStruct(type, points) {
+function addHinge(p) {
+  const at = model.structures.filter((s) => s.type === "plate" && s.points.some((q) => Math.hypot(q[0] - p[0], q[1] - p[1]) < 0.01));
+  if (at.length < 2) { toast("A hinge goes where two plates meet: the end of both must be at that point."); return; }
+  addStruct("hinge", [p], { plates: [at[0].id, at[1].id], rotation: "free" });
+}
+function addStruct(type, points, more) {
   change(() => {
     const kind = MAT_FOR[type];
     let m = null;
     if (kind && type !== "polygon") { m = model.materials.find((q) => q.kind === kind); if (!m) { m = defaultMat(kind); model.materials.push(m); } }
     const s = { id: uid(type === "polygon" ? "poly" : type), type, name: nameNext(KIND_NAMES[type], model.structures.filter((q) => q.type === type)), points, material: m ? m.id : null };
-    if (type === "plate") s.interfaces = true;
+    Object.assign(s, more || {});
+    if (type === "plate" || type === "tunnel") s.interfaces = true;
+    if (type === "tunnel") s.segments = 24;
+    if (type === "drain") s.head = Math.min(points[0][1], points[1][1]);
+    if (type === "well") { s.behaviour = "extraction"; s.Q = 1; s.hmin = Math.min(points[0][points[0].length - 1], points[1][points[1].length - 1]); }
+    if (type === "linedisp") { s.ux = 0; s.uy = 0; }
+    if (type === "surfdisp") { s.ux = 0; s.uy = 0; s.uz = 0; }
     if (type === "lineload") { s.qx = 0; s.qy = -10; }
     if (type === "pointload") { s.fx = 0; s.fy = -100; if (is3D()) { s.fz = -100; delete s.fy; } }
     if (type === "surfaceload") s.qz = -20;
@@ -714,7 +791,7 @@ function addStruct(type, points) {
     if (is3D() && type === "polygon") s.depth = 4;
     model.structures.push(s); ui.sel = s.id;
     // A new object starts off in the phases after the initial one, as in Plaxis; polygons start on.
-    if (type !== "polygon") model.phases[0].active[s.id] = false;
+    if (type !== "polygon" && type !== "hinge") model.phases[0].active[s.id] = false;
   });
 }
 function defaultMat(kind) {
@@ -731,21 +808,23 @@ function toggleActive(id) {
   });
 }
 function deleteSel() {
-  const id = ui.sel; if (!id || id === "project") return;
+  const all = [ui.sel, ...ui.more].filter((id) => id && id !== "project" && findAny(id)); if (!all.length) return;
   change(() => {
-    model.structures = model.structures.filter((s) => s.id !== id);
-    model.boreholes = model.boreholes.filter((s) => s.id !== id);
-    model.waterlevels = model.waterlevels.filter((s) => s.id !== id);
-    if (mat(id)) { model.materials = model.materials.filter((m) => m.id !== id); for (const s of model.structures) if (s.material === id) s.material = null; }
-    if (phaseOf(id) && model.phases[0].id !== id) { const p = phaseOf(id); for (const q of model.phases) if (q.parent === id) q.parent = p.parent; model.phases = model.phases.filter((q) => q.id !== id); ui.phase = p.parent || model.phases[0].id; }
-    for (const p of model.phases) { delete p.active[id]; if (p.loads) delete p.loads[id]; if (p.prestress) delete p.prestress[id]; if (p.water === id) delete p.water; }
-    model.mesh.refine = (model.mesh.refine || []).filter((r) => r.object !== id);
+    for (const id of all) {
+      model.structures = model.structures.filter((s) => s.id !== id && !(s.plates || []).includes(id));
+      model.boreholes = model.boreholes.filter((s) => s.id !== id);
+      model.waterlevels = model.waterlevels.filter((s) => s.id !== id);
+      if (mat(id)) { model.materials = model.materials.filter((m) => m.id !== id); for (const s of model.structures) if (s.material === id) s.material = null; for (const p of model.phases) for (const k in p.materials || {}) if (p.materials[k] === id) delete p.materials[k]; }
+      if (phaseOf(id) && model.phases[0].id !== id) { const p = phaseOf(id); for (const q of model.phases) if (q.parent === id) q.parent = p.parent; model.phases = model.phases.filter((q) => q.id !== id); ui.phase = p.parent || model.phases[0].id; }
+      for (const p of model.phases) { for (const key of ["active", "loads", "prestress", "materials", "water_in", "contraction"]) if (p[key]) { delete p[key][id]; delete p[key][id + "/soil"]; } if (p.water === id) delete p.water; }
+      model.mesh.refine = (model.mesh.refine || []).filter((r) => r.object !== id);
+    }
     ui.sel = null;
   });
 }
 
 // ---- Panels --------------------------------------------------------------------------------------------------------
-function renderAll() { title(); renderRibbon(); renderLeft(); status(); renderMessages(); draw(); }
+function renderAll() { hint(); title(); renderRibbon(); renderLeft(); status(); renderMessages(); draw(); }
 function title() {
   $("#docname").textContent = model ? "— " + (model.title || "Untitled") + (filePath ? "  ·  " + filePath.split(/[\\/]/).pop() : "") + (dirty ? "  (not saved)" : "") : "";
   document.title = (model ? (model.title || "Untitled") + (dirty ? " •" : "") + " — " : "") + "Plaxis ProMax Modeller";
@@ -764,14 +843,18 @@ function renderRibbon() {
   r.append(group("Edit", tb("Undo", "undo", undo, { disabled: !undoStack.length, iconOnly: true }), tb("Redo", "redo", redo, { disabled: !redoStack.length, iconOnly: true }), tb("Delete", "trash", deleteSel, { disabled: !ui.sel || ui.sel === "project", iconOnly: true })));
   renderSide();
   if (ui.mode === "soil") r.append(group("Soil", tb("Modify soil layers", "layers", () => layersDialog(), { wide: true }), tb("Materials", "material", () => materialsDialog())));
-  if (ui.mode === "structures") r.append(group("Define", tb("Materials", "material", () => materialsDialog())));
+  if (ui.mode === "structures") r.append(group("Define", tb("Materials", "material", () => materialsDialog())),
+    group("Repeat", tb("Copy", "copy", () => copyDialog("copy"), { disabled: !selected().length, title: "Copy the selection, once or many times at equal steps (Ctrl+D)" }), tb("Mirror", "mirror", () => copyDialog("mirror"), { disabled: !selected().length, title: "Mirror the selection about a line" }), tb("Move", "pan", () => copyDialog("move"), { disabled: !selected().length, title: "Move the selection by a distance" })));
   if (ui.mode === "mesh") r.append(group("Mesh", el("div.tbs", ...COARSE.map((c) => tb(c, model.mesh.coarseness === c ? "check" : "mesh", () => change(() => { model.mesh.coarseness = c; delete model.mesh.factor; meshPreview(); }), { on: model.mesh.coarseness === c })).slice(0, 3)),
     el("div.tbs", ...COARSE.slice(3).map((c) => tb(c, model.mesh.coarseness === c ? "check" : "mesh", () => change(() => { model.mesh.coarseness = c; delete model.mesh.factor; meshPreview(); }), { on: model.mesh.coarseness === c }))),
     tb("Preview mesh", "mesh", () => { meshPreview(); renderAll(); }, { wide: true, title: "A preview only: Plaxis makes the real mesh when it calculates" })));
   if (ui.mode === "stages") r.append(group("Phases", tb("Add phase", "plus", addPhase), tb("Copy phase", "copy", () => addPhase(true))));
   if (is3D()) r.append(group("View", tb("3D", "cube", () => { ui.view = "3d"; v3.planMode = false; setTool("select"); fit(); }, { on: ui.view === "3d" }), tb("Plan", "plan", () => { ui.view = "plan"; fit(); renderAll(); }, { on: ui.view === "plan" }),
     el("div.tbs", el("div.lvl", "Level z", el("input", { type: "number", step: "0.5", value: ui.level, onchange: (e) => { ui.level = +e.target.value; } })))));
+  if (ui.mode === "soil") r.append(group("Start faster", tb("Ready-made", "ready", readyDialog, { title: "A whole model with phases from a short form: excavation, embankment, slope, retaining wall, footing, 3D pit" }), tb("Import", "import", importDialog, { title: "Bring in a drawing (DXF, DWG) or a table of boreholes and soils (Excel, CSV)" })));
+  if (ui.mode === "stages") r.append(group("Settings", tb("Design approaches", "factor", designDialog, { title: "Partial factors on soil strength and loads" }), tb("Time curves", "wave", curvesDialog, { title: "Time curves for dynamic loads and earthquakes" })));
   r.append(group("Calculate", tb("Check", "check", checkModel), tb("Calculate in Plaxis", "calculate", calculateDialog, { primary: true, wide: true, title: "Builds the model in Plaxis, meshes and calculates it, reads the results and closes Plaxis (uses a Plaxis licence while it runs)" }),
+    tb("What-if", "whatif", whatIfDialog, { title: "Calculate the model again and again with one or two values changed, and compare" }),
     tb("Results", "viewer", openViewer, { disabled: !(ui.run && ui.run.results) && !model._results })));
   r.append(group("ProMax", tb("ProMax", "promax", togglePmx, { on: pmxShown(), iconOnly: true, title: "Show or hide the ProMax panel" })));
   const modes = [["soil", "Soil", "soil"], ["structures", "Structures", "structures"], ["mesh", "Mesh", "mesh"], ["flow", "Flow conditions", "flow"], ["stages", "Staged construction", "stages"]];
@@ -821,8 +904,9 @@ function renderLeft() {
     layerPolygons().forEach((Lp) => explorer.append(treeNode((mat(Lp.material) || {}).name || "Layer " + (Lp.index + 1), { depth: 1, swatch: (mat(Lp.material) || {}).colour, sel: ui.sel === Lp.id, onclick: sel(Lp.id), active: activeIn(Lp.id, ui.phase), onactive: () => toggleActive(Lp.id) })));
   }
   grp("materials", "Materials", "material", model.materials.map((m) => treeNode(m.name, { depth: 1, swatch: m.colour, sel: ui.sel === m.id, onclick: sel(m.id), ondblclick: () => materialsDialog(m.id), title: MAT_KINDS[m.kind] })));
-  grp("structures", "Structures", "structures", model.structures.map((s) => treeNode(s.name, { depth: 1, icon: { polygon: "polygon", plate: "plate", anchor: "anchor", fixedanchor: "fixed", geogrid: "geogrid", embedded: "embedded", interface: "interface", lineload: "lineload", pointload: "pointload", surfaceload: "surfaceload" }[s.type],
-    sel: ui.sel === s.id, onclick: sel(s.id), active: stages ? activeIn(s.id, ui.phase) : null, onactive: () => toggleActive(s.id), title: KIND_NAMES[s.type] })));
+  grp("structures", "Structures", "structures", model.structures.map((s) => treeNode(s.name, { depth: 1, icon: { polygon: "polygon", plate: "plate", anchor: "anchor", fixedanchor: "fixed", geogrid: "geogrid", embedded: "embedded", interface: "interface", lineload: "lineload", pointload: "pointload", surfaceload: "surfaceload", tunnel: "tunnel", hinge: "hinge", drain: "drain", well: "well", linedisp: "linedisp", surfdisp: "linedisp" }[s.type],
+    sel: isSel(s.id), onclick: (e) => { if (e.shiftKey || e.ctrlKey || e.metaKey) pickMore(s.id); else ui.sel = s.id; renderAll(); }, active: stages && s.type !== "hinge" ? activeIn(s.id, ui.phase) : null, onactive: () => toggleActive(s.id), title: KIND_NAMES[s.type] })));
+  if (stages) for (const s of model.structures.filter((q) => q.type === "tunnel")) if (openGroups.structures) explorer.append(treeNode("Soil inside " + s.name, { depth: 1, icon: "soil", sel: ui.sel === s.id + "/soil", onclick: sel(s.id + "/soil"), active: activeIn(s.id + "/soil", ui.phase), onactive: () => toggleActive(s.id + "/soil") }));
   if (!is3D()) grp("water", "Water levels", "water", model.waterlevels.map((w) => treeNode(w.name, { depth: 1, icon: "water", sel: ui.sel === w.id, onclick: sel(w.id) })));
 
   // As in PLAXIS Input: the Phases explorer (Staged construction), the Selection explorer, then the Model explorer.
@@ -858,15 +942,17 @@ function renderRight() {
   const id = ui.sel, props = el("div.props");
   let head = "Project";
   if (ui.mode === "stages" && (!id || id === ui.phase || id === "project")) { head = "Phase"; phaseProps(props); }
+  else if (ui.more.size) { head = selected().length + " objects"; manyProps(props); }
   else if (!id || id === "project") projectProps(props);
+  else if (String(id).endsWith("/soil")) { head = "Soil inside a tunnel"; const t = struct(id.slice(0, -5)); props.append(el("div.sec", "Soil inside " + t.name), prop("Active in this phase", "", el("input", { type: "checkbox", checked: activeIn(id, ui.phase), onchange: () => toggleActive(id) }))); soilPhaseProps(props, id, null); }
   else if (struct(id)) { const s = struct(id); head = KIND_NAMES[s.type]; structProps(props, s); }
   else if (model.boreholes.find((b) => b.id === id)) { head = "Borehole"; boreholeProps(props, model.boreholes.find((b) => b.id === id)); }
   else if (mat(id)) { const m = mat(id); head = "Material"; props.append(el("div.sec", m.name), prop("Kind", "", el("span", MAT_KINDS[m.kind])), el("div.actions", el("button.btn.primary", { onclick: () => materialsDialog(m.id) }, "Edit material…"))); }
   else if (model.waterlevels.find((w) => w.id === id)) { head = "Water level"; waterProps(props, model.waterlevels.find((w) => w.id === id)); }
   else if (String(id).startsWith("layer")) { head = "Soil layer"; const Lp = layerPolygons().find((q) => q.id === id); props.append(el("div.sec", "Layer " + (Lp.index + 1)), prop("Material", "", el("span", (mat(Lp.material) || {}).name || "none")),
-    ui.mode === "stages" ? prop("Active in this phase", "", el("input", { type: "checkbox", checked: activeIn(id, ui.phase), onchange: () => toggleActive(id) })) : null, el("div.actions", el("button.btn", { onclick: () => layersDialog() }, "Modify soil layers…"))); }
+    ui.mode === "stages" ? prop("Active in this phase", "", el("input", { type: "checkbox", checked: activeIn(id, ui.phase), onchange: () => toggleActive(id) })) : null); if (ui.mode === "stages") soilPhaseProps(props, id, Lp.material); props.append(el("div.actions", el("button.btn", { onclick: () => layersDialog() }, "Modify soil layers…"))); }
   else if (phaseOf(id)) { head = "Phase"; phaseProps(props); }
-  R.append(el("div.panel-head", "Selection explorer", el("span.sub", head), el("span.spacer"), ui.sel && ui.sel !== "project" && !String(ui.sel).startsWith("layer") ? el("button.btn.sm.danger", { onclick: deleteSel, title: "Delete" }, icon("trash")) : null), el("div.panel-scroll", props));
+  R.append(el("div.panel-head", "Selection explorer", el("span.sub", head), el("span.spacer"), ui.sel && ui.sel !== "project" && !String(ui.sel).startsWith("layer") && !String(ui.sel).endsWith("/soil") ? el("button.btn.sm.danger", { onclick: deleteSel, title: "Delete" }, icon("trash")) : null), el("div.panel-scroll", props));
 }
 function projectProps(p) {
   const c = model.contour;
@@ -895,6 +981,23 @@ function structProps(p, s) {
   if (kind) p.append(prop("Material", "", select(s.material, [[null, s.type === "polygon" ? "From the boreholes" : "None"], ...model.materials.filter((m) => m.kind === kind).map((m) => [m.id, m.name])], (v) => s.material = v)));
   if (ui.mode === "stages") { phaseObjectProps(p, s); prestressProps(p, s); p.append(el("div.sec", "Shape")); }
   if (s.type === "plate" && !is3D()) p.append(prop("Interfaces both sides", "", check(s.interfaces, (v) => s.interfaces = v)));
+  if (s.type === "tunnel") p.append(prop("Radius", "m", num(s.radius, (v) => s.radius = v)), prop("Straight parts in the lining", "", num(s.segments || 24, (v) => s.segments = clamp(Math.round(v || 24), 8, 72), { step: "1" })), prop("Interface outside", "", check(s.interfaces, (v) => s.interfaces = v)),
+    prop("Ground loss (contraction)", "", check(s.contraction, (v) => { if (v) s.contraction = true; else { delete s.contraction; for (const ph of model.phases) if (ph.contraction) delete ph.contraction[s.id]; } })));
+  if (s.type === "hinge") {
+    const plates = model.structures.filter((q) => q.type === "plate").map((q) => [q.id, q.name]);
+    p.append(prop("From plate", "", select((s.plates || [])[0], plates, (v) => s.plates = [v, (s.plates || [])[1]])), prop("To plate", "", select((s.plates || [])[1], plates, (v) => s.plates = [(s.plates || [])[0], v])),
+      prop("Rotation", "", select(s.rotation || "free", [["free", "Free (hinge)"], ["elastic", "Elastic spring"], ["elastoplastic", "Spring that yields"]], (v) => s.rotation = v)));
+    if (s.rotation && s.rotation !== "free") p.append(prop("Stiffness", "kNm/rad/m", num(s.stiffness, (v) => s.stiffness = v)));
+    if (s.rotation === "elastoplastic") p.append(prop("Mp", "kNm/m", num(s.Mp, (v) => s.Mp = v)));
+  }
+  if (s.type === "drain") p.append(prop("Head", "m", num(s.head, (v) => s.head = v)));
+  if (s.type === "well") p.append(prop("Behaviour", "", select(s.behaviour, [["extraction", "Pumps out"], ["infiltration", "Lets in"]], (v) => s.behaviour = v)), prop("Discharge", is3D() ? "m³/day" : "m³/day/m", num(s.Q, (v) => s.Q = v)), prop("Lowest head", "m", num(s.hmin, (v) => s.hmin = v)));
+  if (s.type === "linedisp" || s.type === "surfdisp") { p.append(el("div.sec", "Displacement")); for (const k of is3D() ? ["ux", "uy", "uz"] : ["ux", "uy"]) p.append(prop(k, "m", num(s[k], (v) => { if (v == null) delete s[k]; else s[k] = v; }, { placeholder: "free" }))); }
+  if (["lineload", "pointload", "surfaceload"].includes(s.type)) p.append(prop("Kind of load", "", select(s.nature || "variable", [["variable", "Variable"], ["permanent", "Permanent"]], (v) => { if (v === "permanent") s.nature = v; else delete s.nature; })));
+  if (["lineload", "pointload", "surfaceload", "linedisp", "surfdisp"].includes(s.type)) {
+    const kind = s.type.endsWith("disp") ? "displacement" : "load";
+    p.append(prop("Time curve (dynamic)", "", select(s.multiplier, [[null, "None"], ...(model.multipliers || []).filter((m) => (m.kind || "load") === kind).map((m) => [m.id, m.name])], (v) => { if (v) s.multiplier = v; else delete s.multiplier; })));
+  }
   if (s.type === "interface") p.append(prop("Side", "", select(s.side || "positive", [["positive", "Positive"], ["negative", "Negative"]], (v) => s.side = v)));
   if (s.type === "lineload") p.append(el("div.sec", "Load"), prop("qx", "kN/m/m", num(s.qx, (v) => s.qx = v)), prop(is3D() ? "qz" : "qy", "kN/m/m", num(is3D() ? s.qz : s.qy, (v) => is3D() ? s.qz = v : s.qy = v)));
   if (s.type === "pointload") p.append(el("div.sec", "Load"), prop("Fx", "kN/m", num(s.fx, (v) => s.fx = v)), is3D() ? prop("Fz", "kN", num(s.fz, (v) => s.fz = v)) : prop("Fy", "kN/m", num(s.fy, (v) => s.fy = v)));
@@ -907,19 +1010,44 @@ function structProps(p, s) {
       ...pt.map((v, k) => el("input", { type: "number", step: "any", value: v, title: "xyz"[k], onchange: (e) => change(() => { s.points[i][k] = +e.target.value; }) }))));
     p.append(row);
   });
-  if (!is3D() && ["plate", "anchor", "geogrid", "embedded", "interface", "lineload"].includes(s.type)) p.append(prop("Length", "m", el("span", fmt(Math.hypot(s.points[1][0] - s.points[0][0], s.points[1][1] - s.points[0][1]), 3))));
+  if (!is3D() && ["plate", "anchor", "geogrid", "embedded", "interface", "lineload", "drain", "well", "linedisp"].includes(s.type)) p.append(prop("Length", "m", el("span", fmt(Math.hypot(s.points[1][0] - s.points[0][0], s.points[1][1] - s.points[0][1]), 3))));
   if (s.type === "polygon" && !is3D()) p.append(prop("Area", "m²", el("span", fmt(Math.abs(PP.area(s.points)), 3))));
   const ref = (model.mesh.refine || []).find((r) => r.object === s.id);
   p.append(el("div.sec", "Mesh"), prop("Coarseness factor", "", num(ref ? ref.factor : null, (v) => { model.mesh.refine = (model.mesh.refine || []).filter((r) => r.object !== s.id); if (v != null) model.mesh.refine.push({ object: s.id, factor: v }); }, { placeholder: "1 (as the mesh)", step: "0.05" })));
 }
 function phaseObjectProps(p, s) {
   const ph = phaseOf(ui.phase);
+  if (s.type === "hinge") return;
   p.append(el("div.sec", "In " + ph.name), prop("Active", "", el("input", { type: "checkbox", checked: activeIn(s.id, ui.phase), onchange: () => toggleActive(s.id) })));
+  if (s.type === "polygon") soilPhaseProps(p, s.id, s.material);
+  if (s.type === "tunnel") p.append(prop("Soil inside", "", el("input", { type: "checkbox", checked: activeIn(s.id + "/soil", ui.phase), onchange: () => toggleActive(s.id + "/soil") })));
+  if (s.type === "tunnel" && s.contraction && ph !== model.phases[0]) p.append(prop("Ground loss", "%", num((ph.contraction || {})[s.id], (v) => { ph.contraction = { ...(ph.contraction || {}) }; if (v == null) delete ph.contraction[s.id]; else ph.contraction[s.id] = v; }, { placeholder: "none in this phase" })));
+  if (["plate", "tunnel"].includes(s.type) && ph !== model.phases[0]) p.append(prop("Material from here on", "", select((ph.materials || {})[s.id], [[null, "As before"], ...model.materials.filter((m) => m.kind === "plate").map((m) => [m.id, m.name])], (v) => { ph.materials = { ...(ph.materials || {}) }; if (v) ph.materials[s.id] = v; else delete ph.materials[s.id]; })));
   if (["lineload", "pointload", "surfaceload"].includes(s.type)) {
     const now = loadIn(s.id, ui.phase) || {};
     const keys = s.type === "lineload" ? (is3D() ? ["qx", "qz"] : ["qx", "qy"]) : s.type === "pointload" ? (is3D() ? ["fx", "fz"] : ["fx", "fy"]) : ["qz"];
     for (const k of keys) p.append(prop(k + " in this phase", "", num(now[k] ?? s[k], (v) => { ph.loads = ph.loads || {}; ph.loads[s.id] = { ...(ph.loads[s.id] || {}), [k]: v }; })));
   }
+}
+/** What a phase changes in a soil layer, a polygon or the ground inside a tunnel: its material and its water. */
+function soilPhaseProps(p, id, own) {
+  const ph = phaseOf(ui.phase), first = ph === model.phases[0], soils = model.materials.filter((m) => m.kind === "soil");
+  if (first) return;
+  const put = (key, v) => { ph[key] = { ...(ph[key] || {}) }; if (v == null) delete ph[key][id]; else ph[key][id] = v; if (!Object.keys(ph[key]).length) delete ph[key]; };
+  const before = keptIn("materials", id, ph.parent) || own;
+  p.append(prop("Material from here on", "", select((ph.materials || {})[id], [[null, "As before" + (mat(before) ? ": " + mat(before).name : "")], ...soils.map((m) => [m.id, m.name])], (v) => put("materials", v))));
+  const w = (ph.water_in || {})[id];
+  p.append(prop("Water here", "", select(w && w.mode, [[null, "As before"], ["global", "The water table"], ["dry", "Dry"], ["interpolate", "Between the soils above and below"], ["head", "A head of its own"], ["pressure", "A pressure that grows with depth"]], (v) => put("water_in", v ? { mode: v, ...(v === "head" ? { head: headAt(model.contour.xmin) ?? 0 } : v === "pressure" ? { yref: 0, pref: 0, pinc: -10 } : {}) } : null))));
+  if (w && w.mode === "head") p.append(prop("Head", "m", num(w.head, (v) => w.head = v)));
+  if (w && w.mode === "pressure") p.append(prop("At level", "m", num(w.yref, (v) => w.yref = v)), prop("Pressure there (minus)", "kN/m²", num(w.pref, (v) => w.pref = v)), prop("Change per metre down", "kN/m²/m", num(w.pinc, (v) => w.pinc = v)));
+}
+function manyProps(p) {
+  p.append(el("div.sec", selected().length + " objects selected"));
+  for (const id of selected()) p.append(el("div", { style: { padding: "2px 12px" } }, struct(id).name));
+  const same = new Set(selected().map((id) => MAT_FOR[struct(id).type]));
+  if (same.size === 1 && [...same][0]) { const kind = [...same][0], now = new Set(selected().map((id) => struct(id).material)); p.append(prop("Material", "", select(now.size === 1 ? [...now][0] : "", [...(now.size > 1 ? [["", "Different"]] : []), ...model.materials.filter((m) => m.kind === kind).map((m) => [m.id, m.name])], (v) => { if (v) for (const id of selected()) struct(id).material = v; }))); }
+  if (ui.mode === "stages") p.append(prop("Active in " + phaseOf(ui.phase).name, "", el("input", { type: "checkbox", checked: selected().every((id) => activeIn(id, ui.phase)), onchange: (e) => { const on = e.target.checked, ids = selected(); const keep = ui.sel, more = [...ui.more]; change(() => { for (const id of ids) phaseOf(ui.phase).active[id] = on; }); ui.sel = keep; more.forEach((m) => ui.more.add(m)); renderAll(); } })));
+  p.append(el("div.actions", el("button.btn", { onclick: () => copyDialog("copy") }, icon("copy"), "Copy…"), el("button.btn", { onclick: () => copyDialog("mirror") }, icon("mirror"), "Mirror…"), el("button.btn", { onclick: () => copyDialog("move") }, icon("pan"), "Move…")));
 }
 function prestressProps(p, s) {
   const ph = phaseOf(ui.phase);
@@ -940,11 +1068,26 @@ function phaseProps(p) {
   p.append(el("div.sec", "Phase"), prop("Name", "", text(ph.name, (v) => ph.name = v)),
     prop("Start from", "", first ? el("span", "—") : select(ph.parent, model.phases.filter((q) => q !== ph).map((q) => [q.id, q.name]), (v) => ph.parent = v)),
     prop("Calculation type", "", select(ph.calc, (first ? ["K0 procedure", "Gravity loading"] : CALCS.slice(2)).map((c) => [c, c]), (v) => ph.calc = v)));
+  if (!first && (model.design_approaches || []).length) p.append(prop("Design approach", "", select(ph.design === "" ? "-" : ph.design, [[null, "As before" + (designIn(ph.parent) ? ": " + ((model.design_approaches.find((a) => a.id === designIn(ph.parent)) || {}).name) : ": none")], ["-", "None (real values)"], ...model.design_approaches.map((a) => [a.id, a.name])], (v) => { if (v == null) delete ph.design; else ph.design = v === "-" ? "" : v; })));
+  if (ph.calc === "Fully coupled") p.append(prop("Time interval", "day", num(ph.time, (v) => ph.time = v)));
+  if (ph.calc === "Dynamic") {
+    const d = ph.dynamic || {}, put = (fn) => { ph.dynamic = { ...(ph.dynamic || {}) }; fn(ph.dynamic); };
+    p.append(prop("Duration", "s", num(d.time, (v) => put((q) => q.time = v))), prop("Time steps", "", num(d.steps, (v) => put((q) => { if (v == null) delete q.steps; else q.steps = Math.round(v); }), { placeholder: "Plaxis chooses", step: "1" })));
+    if (d.steps) p.append(prop("Parts per step", "", num(d.substeps, (v) => put((q) => { if (v == null) delete q.substeps; else q.substeps = Math.round(v); }), { placeholder: "Plaxis chooses", step: "1" })));
+    const kinds = [[null, "As Plaxis"], ["viscous", "Viscous"], ["free-field", "Free-field"], ["compliant base", "Compliant base"], ["none", "None (fixed)"]];
+    for (const [k, l] of is3D() ? [["xmin", "Edge x min"], ["xmax", "Edge x max"], ["ymin", "Edge y min"], ["ymax", "Edge y max"], ["zmin", "Bottom"]] : [["xmin", "Left edge"], ["xmax", "Right edge"], ["ymin", "Bottom"]])
+      p.append(prop(l, "", select((d.boundaries || {})[k], kinds, (v) => put((q) => { q.boundaries = { ...(q.boundaries || {}) }; if (v) q.boundaries[k] = v; else delete q.boundaries[k]; }))));
+  }
   if (ph.calc === "Consolidation") p.append(prop("Time interval", "day", num(ph.time, (v) => ph.time = v)));
   if (!first) p.append(prop("Reset displacements", "", check(ph.reset_displacements, (v) => ph.reset_displacements = v)));
   p.append(prop("Water", "", select(ph.water, [[null, "Inherited / boreholes"], ...model.waterlevels.map((w) => [w.id, w.name])], (v) => ph.water = v)));
+  if (!first) {
+    const c = ph.settings || {}, put = (k, v) => { ph.settings = { ...(ph.settings || {}) }; if (v == null || v === false) delete ph.settings[k]; else ph.settings[k] = v; if (!Object.keys(ph.settings).length) delete ph.settings; };
+    p.append(el("div.sec", "Calculation settings"), prop("Most steps", "", num(c.max_steps, (v) => put("max_steps", v == null ? null : Math.round(v)), { placeholder: "as Plaxis (1000)", step: "1" })), prop("Tolerated error", "", num(c.tolerance, (v) => put("tolerance", v), { placeholder: "as Plaxis (0.01)" })),
+      prop("Largest load part per step", "", num(c.max_load_fraction, (v) => put("max_load_fraction", v), { placeholder: "as Plaxis (0.5)" })), prop("Updated mesh", "", check(c.updated_mesh, (v) => put("updated_mesh", v))), prop("Ignore undrained behaviour", "", check(c.ignore_undrained, (v) => put("ignore_undrained", v))));
+  }
   p.append(el("div.sec", "Switched on here"));
-  const ons = [...layerPolygons().map((Lp) => [Lp.id, (mat(Lp.material) || {}).name || "Layer"]), ...model.structures.map((s) => [s.id, s.name])];
+  const ons = [...layerPolygons().map((Lp) => [Lp.id, (mat(Lp.material) || {}).name || "Layer"]), ...model.structures.filter((s) => s.type !== "hinge").flatMap((s) => s.type === "tunnel" ? [[s.id, s.name], [s.id + "/soil", "Soil inside " + s.name]] : [[s.id, s.name]])];
   for (const [id, name] of ons) p.append(el("div.row", el("label", name), el("input", { type: "checkbox", checked: activeIn(id, ph.id), onchange: () => toggleActive(id) })));
 }
 
@@ -1025,16 +1168,22 @@ function layersDialog(focus) {
 
 const MAT_FIELDS = {
   soil: (m) => {
-    const general = [["name", "Name", "", "text"], ["model", "Material model", "", ["Linear elastic", "Mohr-Coulomb", "Hardening soil", "HS small", "Soft soil"]], ["drainage", "Drainage type", "", ["Drained", "Undrained A", "Undrained B", "Undrained C", "Non-porous"]],
+    const general = [["name", "Name", "", "text"], ["model", "Material model", "", ["Linear elastic", "Mohr-Coulomb", "Hardening soil", "HS small", "Soft soil", "Soft soil creep", "Hoek-Brown", "Jointed rock"]], ["drainage", "Drainage type", "", ["Drained", "Undrained A", "Undrained B", "Undrained C", "Non-porous"]],
       ["colour", "Colour", "", "color"], ["gammaUnsat", "γ unsat", "kN/m³"], ["gammaSat", "γ sat", "kN/m³"]];
     const stiff = { "Linear elastic": [["E", "E'", "kN/m²"], ["nu", "ν'", ""]], "Mohr-Coulomb": [["E", "E'", "kN/m²"], ["nu", "ν'", ""], ["c", "c'ref", "kN/m²"], ["phi", "φ'", "°"], ["psi", "ψ", "°"]],
       "Hardening soil": [["E50", "E50 ref", "kN/m²"], ["Eoed", "Eoed ref", "kN/m²"], ["Eur", "Eur ref", "kN/m²"], ["m", "power m", ""], ["nuUR", "ν ur", ""], ["c", "c'ref", "kN/m²"], ["phi", "φ'", "°"], ["psi", "ψ", "°"]],
       "HS small": [["E50", "E50 ref", "kN/m²"], ["Eoed", "Eoed ref", "kN/m²"], ["Eur", "Eur ref", "kN/m²"], ["m", "power m", ""], ["nuUR", "ν ur", ""], ["c", "c'ref", "kN/m²"], ["phi", "φ'", "°"], ["psi", "ψ", "°"], ["G0", "G0 ref", "kN/m²"], ["gamma07", "γ 0.7", ""]],
-      "Soft soil": [["lambda", "λ*", ""], ["kappa", "κ*", ""], ["c", "c'ref", "kN/m²"], ["phi", "φ'", "°"], ["psi", "ψ", "°"]] }[m.model || "Mohr-Coulomb"];
-    if (m.drainage === "Undrained C") stiff.push(["Su", "su ref", "kN/m²"]);
-    return [["General", general], ["Mechanical", stiff], ["Groundwater", [["kx", "k x", "m/day"], [is3D() ? "kz" : "ky", is3D() ? "k z" : "k y", "m/day"]]], ["Interfaces", [["Rinter", "R inter", ""]]], ["Initial", [["K0", "K0 (empty: Jaky)", ""]]]];
+      "Soft soil": [["lambda", "λ*", ""], ["kappa", "κ*", ""], ["c", "c'ref", "kN/m²"], ["phi", "φ'", "°"], ["psi", "ψ", "°"]],
+      "Soft soil creep": [["lambda", "λ*", ""], ["kappa", "κ*", ""], ["mu", "μ*", ""], ["c", "c'ref", "kN/m²"], ["phi", "φ'", "°"], ["psi", "ψ", "°"]],
+      "Hoek-Brown": [["E", "E rock mass", "kN/m²"], ["nu", "ν'", ""], ["sigmaci", "|σ ci|", "kN/m²"], ["mi", "m i", ""], ["GSI", "GSI", ""], ["D", "D", ""], ["psimax", "ψ max", "°"], ["sigmapsi", "|σ ψ|", "kN/m²"]],
+      "Jointed rock": [["E1", "E1 (intact)", "kN/m²"], ["nu1", "ν1", ""], ["E2", "E2 (across)", "kN/m²"], ["nu2", "ν2", ""], ["G2", "G2", "kN/m²"]] }[m.model || "Mohr-Coulomb"];
+    if (m.drainage === "Undrained C" || m.drainage === "Undrained B") stiff.push(["Su", "su ref", "kN/m²"]);
+    const more = [];
+    if (m.model === "Jointed rock") more.push(["Joints", [1, 2, 3].flatMap((n) => [["dip_" + n, "α1 dip, joint " + n, "°"], ...(is3D() ? [["strike_" + n, "α2 strike, joint " + n, "°"]] : []), ["c_" + n, "c, joint " + n, "kN/m²"], ["phi_" + n, "φ, joint " + n, "°"], ["psi_" + n, "ψ, joint " + n, "°"]])]);
+    if (["Linear elastic", "Mohr-Coulomb"].includes(m.model || "Mohr-Coulomb") || m.drainage === "Undrained B" || m.drainage === "Undrained C") more.push(["With depth", [["yref", is3D() ? "z ref" : "y ref", "m"], ...(["Linear elastic", "Mohr-Coulomb"].includes(m.model || "Mohr-Coulomb") ? [["Einc", "E' per metre down", "kN/m²/m"]] : []), ...(m.model === "Linear elastic" ? [] : /Undrained [BC]/.test(m.drainage) ? [["Suinc", "su per metre down", "kN/m²/m"]] : [["cinc", "c' per metre down", "kN/m²/m"]])]]);
+    return [["General", general], ["Mechanical", stiff], ...more, ["Groundwater", [["kx", "k x", "m/day"], [is3D() ? "kz" : "ky", is3D() ? "k z" : "k y", "m/day"]]], ["Interfaces", [["Rinter", "R inter", ""]]], ["Initial", [["K0", "K0 (empty: Jaky)", ""], ["OCR", "OCR", ""], ["POP", "POP", "kN/m²"]]], ["Damping", [["rayleighA", "Rayleigh α", "1/s"], ["rayleighB", "Rayleigh β", "s"]]]];
   },
-  plate: () => [["General", [["name", "Name", "", "text"], ["colour", "Colour", "", "color"]]], ["Mechanical", is3D() ? [["d", "Thickness d", "m"], ["E", "E", "kN/m²"], ["gamma", "γ", "kN/m³"], ["nu", "ν", ""]] : [["EA", "EA", "kN/m"], ["EI", "EI", "kN m²/m"], ["w", "w", "kN/m/m"], ["nu", "ν", ""]]]],
+  plate: () => [["General", [["name", "Name", "", "text"], ["colour", "Colour", "", "color"]]], ["Mechanical", is3D() ? [["d", "Thickness d", "m"], ["E", "E", "kN/m²"], ["gamma", "γ", "kN/m³"], ["nu", "ν", ""]] : [["EA", "EA", "kN/m"], ["EI", "EI", "kN m²/m"], ["w", "w", "kN/m/m"], ["nu", "ν", ""]]], ...(is3D() ? [] : [["Yielding", [["Mp", "Mp (empty: never yields)", "kNm/m"], ["Np", "Np", "kN/m"]]]]), ["Damping", [["rayleighA", "Rayleigh α", "1/s"], ["rayleighB", "Rayleigh β", "s"]]]],
   anchor: () => [["General", [["name", "Name", "", "text"], ["colour", "Colour", "", "color"]]], ["Mechanical", [["EA", "EA", "kN"], ["Lspacing", "L spacing", "m"], ["Fmax", "|F max,tens|", "kN"]]]],
   geogrid: () => [["General", [["name", "Name", "", "text"], ["colour", "Colour", "", "color"]]], ["Mechanical", [["EA", "EA", "kN/m"]]]],
   embedded: () => [["General", [["name", "Name", "", "text"], ["colour", "Colour", "", "color"]]], ["Mechanical", [["E", "E", "kN/m²"], ["gamma", "γ", "kN/m³"], ["diameter", "Diameter", "m"], ["Lspacing", "L spacing", "m"]]], ["Skin and base", [["Tskin_start", "T skin,start,max", "kN/m"], ["Tskin_end", "T skin,end,max", "kN/m"], ["Fmax", "F max", "kN"]]]],
@@ -1065,7 +1214,7 @@ function materialsDialog(focus, done) {
         else input = el("input", { type: "number", step: "any", value: m[key] ?? "", onchange: (e) => { m[key] = e.target.value === "" ? null : +e.target.value; } });
         p.append(prop(label, unit, input));
       }
-      const used = model.structures.filter((s) => s.material === m.id).length + model.boreholes.filter((b) => b.layers.some((l) => l.material === m.id)).length;
+      const used = model.structures.filter((s) => s.material === m.id).length + model.boreholes.filter((b) => b.layers.some((l) => l.material === m.id)).length + model.phases.filter((ph) => Object.values(ph.materials || {}).includes(m.id)).length;
       p.append(el("div.actions", el("button.btn.sm.danger", { disabled: used > 0, title: used ? "In use by " + used + " object(s)" : "", onclick: () => { work.splice(work.indexOf(m), 1); selId = (work[0] || {}).id; redraw(); } }, "Delete"),
         el("button.btn.sm", { onclick: () => { const c = JSON.parse(JSON.stringify(m)); c.id = m.id + "c" + Date.now() % 1000; c.name = m.name + " (copy)"; work.push(c); selId = c.id; redraw(); } }, "Copy"),
         used ? el("span", { style: { color: "var(--muted)", fontSize: "12px", alignSelf: "center" } }, "Used by " + used + " object" + (used === 1 ? "" : "s")) : null));
@@ -1161,6 +1310,20 @@ async function checkModel() {
   } catch (e) { toast(e.message); }
 }
 
+/* What the model uses beyond the user's Plaxis licence, with the licence to pick (it is remembered). */
+function licenceBox() {
+  const box = el("div", { style: { margin: "10px 0" } });
+  const fill = (j) => {
+    box.innerHTML = "";
+    box.append(el("div.form-grid", el("label", "Your Plaxis licence"), el("select.field.licence", { title: "Bentley's licence levels. Plaxis ProMax works through Plaxis's remote scripting, which Bentley lists under Geotechnical SELECT.", onchange: async (e) => { try { fill(await post("licence", { licence: e.target.value })); } catch (x) { toast(x.message); } } },
+      ...["", ...j.levels].map((l) => { const o = el("option", { value: l }, l || "Not sure"); if (l === j.licence) o.selected = true; return o; }))));
+    if (j.missing.length) box.append(el("div.licence-warn", { style: { marginTop: "10px", padding: "10px 12px", border: "1px solid var(--warn)", borderLeftWidth: "4px" } },
+      el("b", { style: { color: "var(--warn)" } }, j.licence ? "Your licence may not run this model" : "This model needs more than the Standard licence"),
+      ...j.missing.map((t) => el("div", { style: { marginTop: "6px" } }, t))));
+  };
+  if (API) flush().then(() => api("licence")).then(fill).catch((e) => box.append(muted(e.message)));
+  return box;
+}
 function calculateDialog() {
   const body = el("div");
   const opts = { stored_steps: 1, keep_open: false, one_by_one: true };
@@ -1171,6 +1334,7 @@ function calculateDialog() {
     let info = null; try { info = API ? await api("plaxis") : null; } catch (e) { info = { error: e.message }; }
     body.append(el("div.note", icon("licence"), el("div", el("b", "This is the only step that uses a Plaxis licence. "),
       "Plaxis ProMax opens PLAXIS " + model.product + " Input, builds this model in a new project, meshes it, calculates every phase, copies the results into a results file and closes Plaxis again, so the licence is free for others. The Viewer then opens the results with no Plaxis.")));
+    body.append(licenceBox());
     const found = info && info.installs ? info.installs.filter((i) => i.product === model.product) : [];
     const sel = el("select.field#plx");
     for (const i of found) sel.append(el("option", { value: i.path }, i.name));
@@ -1227,14 +1391,222 @@ async function openViewer() {
   catch (e) { toast(e.message); }
 }
 
+// ---- Ready-made models, import, copy, what-if, design approaches, time curves -------------------------------------
+const post = (path, body) => api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+const muted = (...kids) => el("div", { style: { color: "var(--muted)", fontSize: "12px" } }, ...kids);
+/** Puts a model made elsewhere in place of this one, as a step Undo takes back. */
+function replaceModel(m) {
+  if (model) { change(() => { model = m; }); } else load(m, null);
+  $("#welcome") && $("#welcome").remove(); ui.view = is3D() ? "3d" : "plan"; ui.sel = null; fitted = false; fit(); renderAll();
+}
+async function toBase64(file) { const b = new Uint8Array(await file.arrayBuffer()); let s = ""; for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768)); return btoa(s); }
+
+async function readyDialog() {
+  let kinds; try { kinds = (await api("ready")).kinds; } catch (e) { toast(e.message); return; }
+  let at = kinds[0]; const values = {}, body = el("div");
+  const redraw = () => {
+    body.innerHTML = "";
+    const v = values[at.id] = values[at.id] || Object.fromEntries(at.fields.map((f) => [f.key, f.value]));
+    const list = el("div.mat-list");
+    for (const k of kinds) list.append(el("div.it" + (k === at ? ".sel" : ""), { onclick: () => { at = k; redraw(); } }, el("span", k.name), el("span.spacer"), el("span", { style: { opacity: .7, fontSize: "11px", marginLeft: "auto" } }, k.product)));
+    const form = el("div.props"); let grp = null;
+    form.append(el("div", { style: { padding: "10px 12px 4px" } }, at.about));
+    for (const f of at.fields) {
+      if (f.group !== grp) form.append(el("div.sec", grp = f.group));
+      let input;
+      if (f.choices) { input = el("select", { onchange: (e) => v[f.key] = e.target.value }); for (const c of f.choices) { const o = el("option", { value: c }, c); if (c === v[f.key]) o.selected = true; input.append(o); } }
+      else if (typeof f.value === "string") input = el("input", { value: v[f.key], onchange: (e) => v[f.key] = e.target.value.trim() || f.value });
+      else input = el("input", { type: "number", step: f.whole ? "1" : "any", value: v[f.key], onchange: (e) => { v[f.key] = e.target.value === "" ? f.value : +e.target.value; } });
+      form.append(prop(f.label, f.unit, input));
+    }
+    body.append(el("div.mat-wrap", list, el("div.mat-form", form)), el("div", { style: { marginTop: "10px" } }, muted("The values shown are examples, not design data. Replace the soil and structure values with your own. Everything stays editable afterwards.")));
+  };
+  redraw();
+  PP.dialog({ title: "Ready-made model", sub: "A whole model with its phases", body, buttons: [{ label: "Cancel" }, { label: "Make the model", primary: true, run: async () => {
+    try { const j = await post("ready", { id: at.id, values: values[at.id] }); replaceModel(j.model); for (const f of j.findings.filter((q) => q.level !== "info")) say(f.level, f.text); const n = j.model.phases.length - 1; toast(at.name + " made, with " + n + " phase" + (n === 1 ? "" : "s") + " after the initial one."); }
+    catch (e) { toast(e.message, 6000); return false; }
+  } }] });
+}
+
+async function importDialog() {
+  if (!API) { toast("Importing needs Plaxis ProMax running."); return; }
+  const body = el("div"), st = { file: null, data: null, look: null, roles: {}, scale: 1, dx: 0, dy: 0 };
+  const pick = async () => {
+    const f = await PP.pickFile(".dxf,.dwg,.xlsx,.csv"); if (!f) return;
+    if (f.size > 45e6) { toast("That file is over 45 MB. Save only the section you need and pick it again.", 6000); return; }
+    st.file = f; st.data = await toBase64(f); st.look = null;
+    if (/\.(dxf|dwg)$/i.test(f.name)) { try { st.look = await post("import/look", { name: f.name, data: st.data }); st.scale = st.look.scale; st.roles = Object.fromEntries(st.look.layers.map((l) => [l.layer, l.role])); } catch (e) { st.file = null; toast(e.message, 7000); } }
+    redraw();
+  };
+  const redraw = () => {
+    body.innerHTML = "";
+    body.append(el("div.note", icon("import"), el("div", el("b", "A drawing"), " (DXF or DWG section): say what each layer is, and its lines become soil layers, walls, anchors, loads and water levels. ", el("b", "A table"), " (Excel or CSV): boreholes with their levels, and soils with their values.")));
+    body.append(el("div", { style: { display: "flex", gap: "8px", alignItems: "center", marginBottom: "12px" } }, el("button.btn.primary", { onclick: pick }, "Pick a file…"), el("span", st.file ? st.file.name : ""), el("span.spacer"),
+      el("button.btn", { onclick: async () => { try { const j = await api("import/example"); const b = Uint8Array.from(atob(j.data), (c) => c.charCodeAt(0)); PP.download(j.name, b, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"); } catch (e) { toast(e.message); } } }, "Example table")));
+    if (st.look) {
+      const t = el("table.grid", el("thead", el("tr", el("th", "Layer in the drawing"), el("th", "Holds"), el("th", "Becomes")))), tb = el("tbody");
+      for (const l of st.look.layers) {
+        const s = el("select.field", { disabled: !l.usable, onchange: (e) => st.roles[l.layer] = e.target.value }); for (const r of st.look.roles) { const o = el("option", { value: r }, r[0].toUpperCase() + r.slice(1)); if (r === st.roles[l.layer]) o.selected = true; s.append(o); }
+        tb.append(el("tr", el("td", l.layer), el("td", { style: { color: "var(--muted)" } }, l.what), el("td", s)));
+      }
+      t.append(tb); body.append(el("div", { style: { maxHeight: "38vh", overflow: "auto", border: "1px solid var(--border)" } }, t));
+      const size = muted(); const say2 = () => size.textContent = `The drawing is then ${fmt(st.look.width * st.scale, 2)} m wide and ${fmt(st.look.height * st.scale, 2)} m high.`; say2();
+      const unit = el("select.field", { onchange: (e) => { st.scale = +e.target.value; say2(); } }); for (const [v, l] of [[1, "Metres"], [0.001, "Millimetres"], [0.01, "Centimetres"], [0.3048, "Feet"]]) { const o = el("option", { value: v }, l); if (v === st.scale) o.selected = true; unit.append(o); }
+      const n = (k) => el("input.field", { type: "number", step: "any", value: st[k], onchange: (e) => st[k] = +e.target.value });
+      body.append(el("div.form-grid", { style: { marginTop: "12px" } }, el("label", "The drawing is in"), unit, el("label", "Move in x [m]"), n("dx"), el("label", "Move in y [m]"), n("dy")), size);
+    }
+  };
+  redraw();
+  PP.dialog({ title: "Import into the model", size: "md", body, buttons: [{ label: "Cancel" }, { label: "Import", primary: true, run: async () => {
+    if (!st.file) { toast("Pick a file first."); return false; }
+    try {
+      const j = await post("import", { model: model || blank("2D"), name: st.file.name, data: st.data, roles: st.roles, scale: st.scale, dx: st.dx, dy: st.dy });
+      replaceModel(j.model);
+      const made = Object.entries(j.report.made || {}).filter(([, n]) => n).map(([k, n]) => n + " " + k + (n === 1 ? "" : "s")).join(", ");
+      for (const t of (j.report.not_used || [])) say("warning", t);
+      say("ok", "Imported from " + st.file.name + ": " + (made || "nothing") + ". New materials have example values: set your own.");
+    } catch (e) { toast(e.message, 7000); return false; }
+  } }] });
+}
+
+function copyDialog(mode) {
+  const ids = selected(); if (!ids.length) { toast("Select the objects first. Shift or Ctrl and a click adds more."); return; }
+  const xs = ids.flatMap((id) => struct(id).points.map((p) => p[0])), o = { dx: mode === "copy" ? 2.5 : 0, dy: 0, dz: 0, count: 1, at: +Math.max(...xs).toFixed(3), axis: "x", phases: true }, body = el("div");
+  const n = (k, step) => el("input.field", { type: "number", step: step || "any", value: o[k], onchange: (e) => o[k] = +e.target.value });
+  const grid = el("div.form-grid");
+  if (mode === "mirror") { if (is3D()) grid.append(el("label", "Mirror line"), el("select.field", { onchange: (e) => o.axis = e.target.value }, el("option", { value: "x" }, "x = "), el("option", { value: "y" }, "y = "))); grid.append(el("label", is3D() ? "At [m]" : "Mirror line x = [m]"), n("at")); }
+  else {
+    if (mode === "copy") grid.append(el("label", "How many copies"), n("count", "1"));
+    grid.append(el("label", (mode === "copy" ? "Step" : "Distance") + " in x [m]"), n("dx"), el("label", (mode === "copy" ? "Step" : "Distance") + " in y [m]"), n("dy"));
+    if (is3D()) grid.append(el("label", (mode === "copy" ? "Step" : "Distance") + " in z [m]"), n("dz"));
+  }
+  if (mode !== "move") grid.append(el("label", "In the phases"), el("label", el("input", { type: "checkbox", checked: true, onchange: (e) => o.phases = e.target.checked }), " do the same as the originals (on, off, loads, prestress)"));
+  body.append(el("div", { style: { marginBottom: "12px" } }, ids.length === 1 ? struct(ids[0]).name : ids.length + " objects: " + ids.slice(0, 6).map((id) => struct(id).name).join(", ") + (ids.length > 6 ? "…" : "")), grid);
+  PP.dialog({ title: { copy: "Copy", mirror: "Mirror", move: "Move" }[mode], size: "sm", body, buttons: [{ label: "Cancel" }, { label: { copy: "Copy", mirror: "Mirror", move: "Move" }[mode], primary: true, run: async () => {
+    try { const j = await post("edit", { model, mode, objects: ids, ...o }); change(() => { model = j.model; }); ui.sel = j.ids[0]; j.ids.slice(1).forEach((i) => ui.more.add(i)); renderAll(); toast(mode === "move" ? "Moved." : j.ids.length + " new object" + (j.ids.length === 1 ? "." : "s.")); }
+    catch (e) { toast(e.message, 6000); return false; }
+  } }] });
+}
+
+function designDialog() {
+  const work = JSON.parse(JSON.stringify(model.design_approaches || [])), body = el("div");
+  const add = (name, f) => { let i = 1; while (work.some((a) => a.id === "da" + i)) i++; work.push({ id: "da" + i, name, c: 1, phi: 1, su: 1, load_permanent: 1, load_variable: 1, ...f }); redraw(); };
+  const redraw = () => {
+    body.innerHTML = "";
+    body.append(el("div.note", icon("info"), el("div", "A phase with a design approach is calculated with the soil strengths divided by these factors (on tan φ' for friction) and the loads multiplied by theirs. The phases after it keep it until one asks for the real values. In a load's properties, say whether it is permanent or variable.")));
+    if (work.length) {
+      const t = el("table.grid", el("thead", el("tr", ...["Name", "c'", "tan φ'", "su", "Permanent load", "Variable load", ""].map((h) => el("th", h))))), tb = el("tbody");
+      for (const a of work) tb.append(el("tr", el("td", { style: { minWidth: "190px" } }, el("input", { value: a.name, onchange: (e) => a.name = e.target.value })), ...["c", "phi", "su", "load_permanent", "load_variable"].map((k) => el("td.num", el("input", { type: "number", step: "0.05", value: a[k], onchange: (e) => a[k] = +e.target.value }))),
+        el("td", el("button.btn.sm", { title: "Delete", onclick: () => { work.splice(work.indexOf(a), 1); redraw(); } }, "×"))));
+      t.append(tb); body.append(t);
+    }
+    body.append(el("div", { style: { display: "flex", gap: "8px", marginTop: "12px", flexWrap: "wrap" } }, el("button.btn", { onclick: () => add("Own factors", {}) }, "+ New"),
+      el("button.btn", { onclick: () => add("EC7 sets A2 + M2", { c: 1.25, phi: 1.25, su: 1.4, load_variable: 1.3 }) }, "+ Eurocode 7: A2 + M2"), el("button.btn", { onclick: () => add("EC7 sets A1 + M1", { load_permanent: 1.35, load_variable: 1.5 }) }, "+ Eurocode 7: A1 + M1")),
+      el("div", { style: { marginTop: "8px" } }, muted("The Eurocode values are the recommended ones of EN 1997-1 Annex A. Your National Annex can differ: check before use.")));
+  };
+  redraw();
+  PP.dialog({ title: "Design approaches", size: "md", body, buttons: [{ label: "Cancel" }, { label: "OK", primary: true, run: () => { change(() => { model.design_approaches = work; const ids = new Set(work.map((a) => a.id)); for (const p of model.phases) if (p.design && !ids.has(p.design)) delete p.design; if (!work.length) delete model.design_approaches; }); } }] });
+}
+
+function curvesDialog() {
+  const work = JSON.parse(JSON.stringify(model.multipliers || [])), body = el("div"); let at = work[0];
+  const add = (kind) => { let i = 1; while (work.some((a) => a.id === "curve" + i)) i++; at = { id: "curve" + i, name: (kind === "load" ? "Vibration " : "Earthquake ") + i, kind, signal: kind === "load" ? "harmonic" : "table", ...(kind === "load" ? { amplitude: 1, frequency: 10, phase: 0 } : { data: [], data_type: "acceleration", drift_correction: true }) }; work.push(at); redraw(); };
+  const read = (text, g) => text.split(/\r?\n/).map((l) => l.trim().split(/[\s,;]+/).map(Number)).filter((r) => r.length >= 2 && isFinite(r[0]) && isFinite(r[1])).map((r) => [r[0], +(r[1] * g).toPrecision(8)]);
+  const redraw = () => {
+    body.innerHTML = "";
+    const list = el("div.mat-list");
+    for (const [kind, label] of [["load", "For loads"], ["displacement", "For displacements"]]) { list.append(el("div.grp", label, el("button", { onclick: () => add(kind) }, "+ New"))); for (const c of work.filter((q) => q.kind === kind)) list.append(el("div.it" + (c === at ? ".sel" : ""), { onclick: () => { at = c; redraw(); } }, c.name)); }
+    const f = el("div.props");
+    if (at) {
+      const c = at, set = (k, v) => { c[k] = v; redraw(); }, n = (k) => el("input", { type: "number", step: "any", value: c[k] ?? "", onchange: (e) => set(k, e.target.value === "" ? null : +e.target.value) });
+      const sel = (k, opts) => { const s = el("select", { onchange: (e) => set(k, e.target.value) }); for (const [v, l] of opts) { const o = el("option", { value: v }, l); if (v === c[k]) o.selected = true; s.append(o); } return s; };
+      f.append(prop("Name", "", el("input", { value: c.name, onchange: (e) => set("name", e.target.value) })), prop("Signal", "", sel("signal", [["harmonic", "Harmonic (sine)"], ["table", "Table"]])));
+      if (c.signal === "harmonic") f.append(prop("Amplitude", "", n("amplitude")), prop("Frequency", "Hz", n("frequency")), prop("Phase", "°", n("phase")));
+      else {
+        if (c.kind === "displacement") f.append(prop("The values are", "", sel("data_type", [["acceleration", "Accelerations [m/s²]"], ["velocity", "Velocities [m/s]"], ["displacement", "Displacements [m]"]])), prop("Drift correction", "", el("input", { type: "checkbox", checked: !!c.drift_correction, onchange: (e) => set("drift_correction", e.target.checked) })));
+        const g = el("input", { type: "checkbox" });
+        f.append(el("div", { style: { display: "flex", gap: "8px", alignItems: "center", padding: "8px 12px" } }, el("button.btn", { onclick: async () => { const file = await PP.pickFile(".txt,.csv,.dat"); if (!file) return; const d = read(await file.text(), g.checked ? 9.81 : 1); if (d.length < 2) { toast("No rows of time and value were found in that file."); return; } c.data = d; redraw(); } }, "Read a file…"), c.kind === "displacement" ? el("label", g, " it is in g") : null, el("span", (c.data || []).length + " points")),
+          muted(el("div", { style: { padding: "0 12px" } }, "Two columns: time in seconds, then the value.")));
+      }
+      const pts = c.signal === "table" ? c.data || [] : Array.from({ length: 200 }, (_, i) => { const t = i / 199 * 3 / (c.frequency || 1); return [t, (c.amplitude || 0) * Math.sin(2 * Math.PI * (c.frequency || 1) * t + (c.phase || 0) * Math.PI / 180)]; });
+      if (pts.length > 1) {
+        const k = el("canvas", { width: 840, height: 260, style: { width: "420px", height: "130px", margin: "8px 12px", border: "1px solid var(--border)" } }), x = k.getContext("2d"), t0 = pts[0][0], t1 = pts[pts.length - 1][0], m = Math.max(1e-9, pts.reduce((a, p) => Math.max(a, Math.abs(p[1])), 0));
+        x.strokeStyle = PP.css("--border"); x.beginPath(); x.moveTo(0, 130); x.lineTo(840, 130); x.stroke(); x.strokeStyle = PP.css("--accent"); x.lineWidth = 2; x.beginPath(); pts.forEach((p, i) => { const X = (p[0] - t0) / (t1 - t0 || 1) * 840, Y = 130 - p[1] / m * 115; i ? x.lineTo(X, Y) : x.moveTo(X, Y); }); x.stroke();
+        f.append(k, el("div", { style: { padding: "0 12px" } }, muted(`From ${fmt(t0, 3)} to ${fmt(t1, 3)} s, largest ${fmt(m, 3)}.`)));
+      }
+      f.append(el("div.actions", el("button.btn.sm.danger", { onclick: () => { work.splice(work.indexOf(c), 1); at = work[0]; redraw(); } }, "Delete")));
+    } else f.append(el("div.empty", "No time curves yet. Pick + New: for loads (a machine, traffic) or for displacements (an earthquake at the bottom of the model)."));
+    body.append(el("div.mat-wrap", list, el("div.mat-form", f)), el("div", { style: { marginTop: "10px" } }, muted("Pick the curve in the properties of a load or a prescribed displacement; its value there is multiplied by the curve. For an earthquake given as accelerations, put a prescribed displacement along the bottom with ux = 1. It acts in phases of the type Dynamic, which need PLAXIS Ultimate.")));
+  };
+  redraw();
+  PP.dialog({ title: "Time curves", body, buttons: [{ label: "Cancel" }, { label: "OK", primary: true, run: () => { change(() => { model.multipliers = work; const ids = new Set(work.map((c) => c.id)); for (const s of model.structures) if (s.multiplier && !ids.has(s.multiplier)) delete s.multiplier; if (!work.length) delete model.multipliers; }); } }] });
+}
+
+const VARY_SKIP = new Set(["id", "kind", "name", "colour", "model", "drainage"]);
+async function whatIfDialog() {
+  if (!API) { toast("What-if runs need Plaxis ProMax running."); return; }
+  try { const now = await api("whatif"); if (now.state === "running") return whatIfWindow(); } catch (e) { }
+  const body = el("div"), rows = [{}], out = el("div", { style: { marginTop: "12px" } });
+  const label = (k) => { for (const m of model.materials) for (const [, fs] of MAT_FIELDS[m.kind](m)) for (const f of fs) if (f[0] === k) return f[1] + (f[2] ? " [" + f[2] + "]" : ""); return k; };
+  const things = () => {
+    const o = [];
+    for (const m of model.materials) for (const k in m) if (!VARY_SKIP.has(k) && typeof m[k] === "number") o.push([{ what: "material", object: m.id, field: k }, m.name + ": " + label(k), m[k]]);
+    for (const s of model.structures) if (["plate", "embedded", "anchor"].includes(s.type) && (s.points.length === 2)) o.push([{ what: "length", object: s.id }, s.name + ": length [m]", is3D() && s.type === "plate" ? s.depth : +Math.hypot(...s.points[0].map((v, i) => v - s.points[1][i])).toFixed(3)]);
+    o.push([{ what: "water" }, "Water level, moved by [m]", 0]);
+    for (const s of model.structures) if (["lineload", "pointload", "surfaceload"].includes(s.type)) o.push([{ what: "load", object: s.id }, s.name + ": load, times", 1]);
+    for (const s of model.structures) { const f = model.phases.map((p) => (p.prestress || {})[s.id]).find((v) => v != null); if (f != null) o.push([{ what: "prestress", object: s.id }, s.name + ": prestress [kN]", f]); }
+    return o;
+  };
+  const all = things();
+  const vary = () => rows.filter((r) => r.what).map((r) => ({ ...r.what, values: String(r.values || "").split(/[\s;]+|,\s+|,(?=[-\d])/).filter(Boolean).map(Number) }));
+  const plan = async () => {
+    out.innerHTML = ""; const v = vary(); if (!v.length || v.some((q) => !q.values.length)) return;
+    if (v.some((q) => q.values.some((x) => !isFinite(x)))) { out.append(el("div", { style: { color: "var(--danger)" } }, "Write the values as numbers with a space between them.")); return; }
+    try { await flush(); const j = await post("whatif", { plan: true, vary: v }); out.append(el("b", j.cases.length + " runs"), muted("Each is a full calculation, one after another. One Plaxis licence is in use until the last one ends."), el("div.runlog", { style: { marginTop: "6px" } }, j.cases.join("\n"))); }
+    catch (e) { out.append(el("div", { style: { color: "var(--danger)" } }, e.message)); }
+  };
+  const form = el("div");
+  const redraw = () => {
+    form.innerHTML = "";
+    rows.forEach((r, i) => {
+      const s = el("select.field", { onchange: (e) => { const t = all[+e.target.value]; r.what = t && t[0]; r.pick = e.target.value; const v = t && t[2]; r.values = !t ? "" : t[0].what === "water" ? "-1 0 1" : t[0].what === "load" ? "0.8 1 1.2" : [0.8, 1, 1.2].map((k) => +(v * k).toPrecision(4)).join(" "); redraw(); plan(); } }, el("option", { value: "" }, "Pick what to change…"));
+      all.forEach((t, k) => { const o = el("option", { value: k }, t[1]); if (String(k) === r.pick) o.selected = true; s.append(o); });
+      form.append(el("div.form-grid", { style: { marginBottom: "10px" } }, el("label", i ? "And change" : "Change"), s, el("label", "Values to try"), el("input.field", { value: r.values || "", placeholder: "for example 20 25 30", onchange: (e) => { r.values = e.target.value; plan(); } })));
+    });
+    form.append(rows.length < 2 ? el("button.btn", { onclick: () => { rows.push({}); redraw(); } }, "+ A second value (every combination is run)") : el("button.btn", { onclick: () => { rows.pop(); redraw(); plan(); } }, "Remove the second value"));
+  };
+  redraw();
+  const plx = el("select.field"); try { for (const i of (await api("plaxis")).installs.filter((q) => q.product === model.product)) plx.append(el("option", { value: i.path }, i.name)); } catch (e) { }
+  if (!plx.children.length) plx.append(el("option", { value: "" }, "No PLAXIS " + model.product + " found on this PC"));
+  body.append(el("div.note", icon("whatif"), el("div", "The model is calculated once for every value, and the results are put side by side in one table: displacements, wall forces, anchor forces and safety factors.")), licenceBox(), form, el("div.form-grid", { style: { marginTop: "10px" } }, el("label", "Plaxis"), plx), out);
+  PP.dialog({ title: "What-if runs", size: "md", body, buttons: [{ label: "Cancel" }, { label: "Run them all", primary: true, run: async () => { try { await flush(); await post("whatif", { vary: vary(), plaxis: plx.value }); whatIfWindow(); } catch (e) { toast(e.message, 7000); return false; } } }] });
+}
+function whatIfWindow() {
+  const body = el("div"); let closed = false, timer = 0, last = null;
+  const mark = { waiting: "", running: "", done: "✓", failed: "!", stopped: "–" };
+  const fill = (j) => {
+    body.innerHTML = "";
+    const done = j.cases.filter((c) => c.state !== "waiting" && c.state !== "running").length;
+    body.append(el("div", { style: { marginBottom: "10px" } }, el("span.badge." + (j.state === "running" ? "warn" : "ok"), el("span.dot"), j.state === "running" ? "Plaxis licence in use" : "No Plaxis licence in use"), "  " + (j.state === "running" ? `Run ${Math.min(done + 1, j.cases.length)} of ${j.cases.length}` : j.state === "done" ? "Finished" : j.state === "stopped" ? "Stopped" : "No run finished")));
+    const t = el("table.grid", el("thead", el("tr", el("th", ""), ...j.labels.map((l) => el("th.num", l)), ...j.columns.map((c) => el("th.num", c)), el("th", "")))), tb = el("tbody");
+    for (const c of j.cases) tb.append(el("tr", el("td", el("div.step." + c.state, { style: { border: 0, padding: 0, display: "block" } }, el("span.st", mark[c.state]))), ...c.values.map((v) => el("td.num", fmt(v, 3))), ...j.columns.map((k) => el("td.num", c.results && c.results[k] != null ? fmt(c.results[k], 2) : "")),
+      el("td", c.results_file ? el("button.btn.sm", { onclick: () => post("viewer", { results: c.results_file }).catch((e) => toast(e.message)) }, "Open") : c.note ? el("span", { style: { color: "var(--danger)" } }, c.note) : c.state)));
+    t.append(tb); body.append(el("div", { style: { overflow: "auto", maxHeight: "50vh", border: "1px solid var(--border)" } }, t));
+    if (j.table) body.append(el("div", { style: { marginTop: "8px" } }, muted("Table: " + j.table)));
+  };
+  PP.dialog({ title: "What-if runs", body, onclose: () => { closed = true; clearTimeout(timer); }, buttons: [{ label: "Stop all", danger: true, run: async () => { try { await api("whatif", { method: "DELETE" }); } catch (e) { } return false; } }, { label: "Close" }] });
+  const tick = async () => { if (closed) return; try { const j = await api("whatif"); fill(j); if (j.state === "running") timer = setTimeout(tick, 1500); else if (last === "running") say(j.state === "done" ? "ok" : "warning", "What-if runs: " + j.state + ". " + (j.table ? "Table: " + j.table : "")); last = j.state; } catch (e) { timer = setTimeout(tick, 3000); } };
+  tick();
+}
+
 // ---- Menus ---------------------------------------------------------------------------------------------------------
 function menus() {
   PP.menubar($("#menubar"), [
-    ["File", () => [{ label: "New project…", key: "Ctrl+N", run: newDialog }, { label: "Open…", key: "Ctrl+O", run: openDialog }, "-",
+    ["File", () => [{ label: "New project…", key: "Ctrl+N", run: newDialog }, { label: "Ready-made model…", run: readyDialog }, { label: "Open…", key: "Ctrl+O", run: openDialog }, { label: "Import drawing or table…", run: importDialog }, "-",
       { label: "Save", key: "Ctrl+S", run: save }, { label: "Save as…", key: "Ctrl+Shift+S", run: saveAs }, "-",
       { label: "Export Plaxis script (.py)…", run: exportScript }, { label: "Download model file (.ppm)", run: () => PP.download((model.title || "model") + ".ppm", JSON.stringify(model, null, 1), "application/json") }, "-",
       ...Object.keys(samples).map((k) => ({ label: "Open sample: " + samples[k].title, run: () => load(JSON.parse(JSON.stringify(samples[k])), null) }))]],
-    ["Edit", () => [{ label: "Undo", key: "Ctrl+Z", run: undo, enabled: () => undoStack.length > 0 }, { label: "Redo", key: "Ctrl+Y", run: redo, enabled: () => redoStack.length > 0 }, "-", { label: "Delete", key: "Del", run: deleteSel, enabled: () => !!ui.sel && ui.sel !== "project" }]],
+    ["Edit", () => [{ label: "Undo", key: "Ctrl+Z", run: undo, enabled: () => undoStack.length > 0 }, { label: "Redo", key: "Ctrl+Y", run: redo, enabled: () => redoStack.length > 0 }, "-", { label: "Copy…", key: "Ctrl+D", run: () => copyDialog("copy"), enabled: () => selected().length > 0 }, { label: "Mirror…", run: () => copyDialog("mirror"), enabled: () => selected().length > 0 }, { label: "Move…", run: () => copyDialog("move"), enabled: () => selected().length > 0 }, "-", { label: "Delete", key: "Del", run: deleteSel, enabled: () => !!ui.sel && ui.sel !== "project" }]],
     ["View", () => [{ label: "Zoom to model", key: "F", run: fit }, { label: "Zoom in", run: () => using3D() ? (v3.dist /= 1.25, draw()) : v2.zoom(1.25) }, { label: "Zoom out", run: () => using3D() ? (v3.dist *= 1.25, draw()) : v2.zoom(0.8) }, "-",
       { label: "Grid", check: () => ui.grid, run: () => { ui.grid = !ui.grid; draw(); } }, { label: "Snap to grid", check: () => ui.snap, run: () => { ui.snap = !ui.snap; status(); } }, { label: "Labels", check: () => ui.labels, run: () => { ui.labels = !ui.labels; draw(); } },
       { label: "ProMax panel", check: pmxShown, run: togglePmx }, "-",
@@ -1243,10 +1615,10 @@ function menus() {
     ["Structures", () => TOOLS[is3D() ? "structures3D" : "structures"].filter((t) => t[0] !== "select").map(([k, l]) => ({ label: l, run: () => { setMode("structures"); if (is3D()) ui.view = "plan"; setTool(k); fit(); } }))],
     ["Mesh", [...COARSE.map((c) => ({ label: c, check: () => model.mesh.coarseness === c, run: () => { change(() => { model.mesh.coarseness = c; delete model.mesh.factor; }); setMode("mesh"); } })), "-", { label: "Preview mesh", run: () => { setMode("mesh"); meshPreview(); renderAll(); } }]],
     ["Flow conditions", [{ label: "Water level", run: () => { setMode("flow"); setTool("water"); } }]],
-    ["Phases", [{ label: "Add phase", run: () => { setMode("stages"); addPhase(); } }, { label: "Copy phase", run: () => { setMode("stages"); addPhase(true); } }]],
-    ["Calculate", [{ label: "Check model", run: checkModel }, { label: "Calculate in Plaxis…", run: calculateDialog }, { label: "Open results in the Viewer", run: openViewer }]],
+    ["Phases", [{ label: "Add phase", run: () => { setMode("stages"); addPhase(); } }, { label: "Copy phase", run: () => { setMode("stages"); addPhase(true); } }, "-", { label: "Design approaches…", run: designDialog }, { label: "Time curves…", run: curvesDialog }]],
+    ["Calculate", [{ label: "Check model", run: checkModel }, { label: "Calculate in Plaxis…", run: calculateDialog }, { label: "What-if runs…", run: whatIfDialog }, { label: "Open results in the Viewer", run: openViewer }]],
     ["ProMax", [{ label: "Show the ProMax panel", check: pmxShown, run: togglePmx }, { label: "Bring the chat window to the front", run: PM.focus, enabled: () => !!API }, "-", { label: "Ask ProMax…", run: () => { if (!pmxOn) togglePmx(); pmx && pmx.focusBox(); } }]],
-    ["Help", [{ label: "Keyboard shortcuts", run: () => PP.dialog({ title: "Keyboard shortcuts", size: "sm", body: el("table.grid", el("tbody", ...[["Ctrl+Z / Ctrl+Y", "Undo / redo"], ["Ctrl+S", "Save"], ["Ctrl+O", "Open"], ["Del", "Delete the selection"], ["Esc", "Cancel drawing, back to Select"], ["Enter", "Finish a polygon or water level"], ["F", "Zoom to the model"], ["Wheel", "Zoom"], ["Right or middle drag", "Pan (3D: rotate with the left button)"]].map(([k, v]) => el("tr", el("td.mono", k), el("td", v))))) }) },
+    ["Help", [{ label: "Keyboard shortcuts", run: () => PP.dialog({ title: "Keyboard shortcuts", size: "sm", body: el("table.grid", el("tbody", ...[["Ctrl+Z / Ctrl+Y", "Undo / redo"], ["Ctrl+S", "Save"], ["Ctrl+O", "Open"], ["Del", "Delete the selection"], ["Shift or Ctrl + click", "Select more objects"], ["Ctrl+D", "Copy the selection"], ["Esc", "Cancel drawing, back to Select"], ["Enter", "Finish a polygon or water level"], ["F", "Zoom to the model"], ["Wheel", "Zoom"], ["Right or middle drag", "Pan (3D: rotate with the left button)"]].map(([k, v]) => el("tr", el("td.mono", k), el("td", v))))) }) },
       { label: "About the Modeller", run: () => PP.dialog({ title: "Plaxis ProMax Modeller", size: "sm", body: el("div", el("p", "Builds PLAXIS 2D and 3D models with no Plaxis open and no Plaxis licence. The model is saved as a Plaxis ProMax model (.ppm)."), el("p", "Calculate in Plaxis is the only step that uses Plaxis: it builds the model in Plaxis Input, meshes and calculates it, copies the results into a results file (.ppr) and closes Plaxis, giving its licence back. Mesh previews here are for the look only; Plaxis makes the real mesh.")) }) }]],
   ]);
 }
@@ -1262,6 +1634,8 @@ function welcome() {
     el("div.opts",
       el("button.opt", { onclick: () => load(blank("2D"), null) }, icon("plan"), el("div", el("b", "New 2D project"), el("span", "Plane strain or axisymmetry"))),
       el("button.opt", { onclick: () => load(blank("3D"), null) }, icon("cube"), el("div", el("b", "New 3D project"), el("span", "Boreholes, volumes, walls, piles"))),
+      el("button.opt", { onclick: readyDialog }, icon("ready"), el("div", el("b", "Ready-made model"), el("span", "Excavation, embankment, slope, wall, footing"))),
+      el("button.opt", { onclick: importDialog }, icon("import"), el("div", el("b", "Import"), el("span", "Drawing (DXF, DWG) or borehole table (Excel)"))),
       el("button.opt", { onclick: openDialog }, icon("open"), el("div", el("b", "Open a model"), el("span", ".ppm from this PC"))),
       ...Object.keys(samples).slice(0, 1).map((k) => el("button.opt", { onclick: () => load(JSON.parse(JSON.stringify(samples[k])), null) }, icon("layers"), el("div", el("b", "Open the sample"), el("span", samples[k].title)))))));
   $("#stage").append(w);

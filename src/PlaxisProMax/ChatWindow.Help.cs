@@ -121,9 +121,9 @@ internal sealed partial class ChatWindow
     internal void RestartToUpdate()
     {
         if (Updater.Staged is not { } staged) { ShowStaged(); return; }
-        if (_busy)
+        if (Open.Any(w => w._busy))
         {
-            MessageBox.Show(this, "The chat is working. Restart to update when it has finished (or press Stop first).", "Plaxis ProMax");
+            MessageBox.Show(this, "A chat is working. Restart to update when it has finished (or press Stop first).", "Plaxis ProMax");
             return;
         }
         var exe = Updater.ExeIn(Path.Combine(Updater.VersionsFolder, staged));

@@ -69,6 +69,8 @@ internal static class Screenshots
         Shoot(changed, Path.Combine(folder, "27-what-changed.png"), w => ((ChatWindow)w).ShowSampleChanges(Path.Combine(Path.GetTempPath(), "ppm-made-" + Guid.NewGuid().ToString("N"))));
         var bigPdf = new ChatWindow(link, new PlaxisInstall.StartArgs(null, null, null, false), () => null!, sample: true);
         Shoot(bigPdf, Path.Combine(folder, "28-large-pdf-and-dwg.png"), w => ((ChatWindow)w).ShowSampleLargeFiles());
+        var second = new ChatWindow(link, new PlaxisInstall.StartArgs(null, null, null, false), () => null!, sample: true, beside: chat);
+        Shoot(second, Path.Combine(folder, "29-undo-all.png"), w => { ((ChatWindow)w).ShowSample(); ((ChatWindow)w).ShowSampleUndoAll(); });
         app.Shutdown();
         return 0;
     }

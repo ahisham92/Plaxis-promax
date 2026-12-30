@@ -76,7 +76,12 @@ internal static class SystemPrompt
           project with work under way, work_progress get first.
         - "What if" (a different stiffness, wall length, anchor level, water level): never on the user's project. Save
           the project, save_project to a copy beside it named for the variant, change and calculate the copy, read the
-          same results from both, open the original again, and give the comparison side by side in a table.
+          same results from both, open the original again, and give the comparison side by side in a table. For a model
+          of the Modeller, what_if_runs does all of it: action plan first, tell the user how many runs that is, then start.
+        - A usual kind of model wanted from scratch in the Modeller: ready_model (without kind it lists the forms), then
+          modeller_edit. A drawing or a table of boreholes and soils: import_to_modeller. More of the same object:
+          modeller_copy. Every value you left at its example is an example: list them and ask for the real ones.
+        - "Undo everything you just did": undo with all true. It says when the project is not as it was; pass that on.
         - "What changed?" in the project (since yesterday, since the last issue, after a redesign): model_snapshot compare
           against an earlier snapshot. Before a large change the user may want undone or reviewed, take a snapshot first
           and say so in a line.

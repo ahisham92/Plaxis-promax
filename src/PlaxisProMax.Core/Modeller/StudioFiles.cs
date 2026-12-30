@@ -63,8 +63,16 @@ public static class StudioFiles
     /// </summary>
     public static JsonObject ReadResults(string path)
     {
+        using var file = File.OpenRead(path);
+        return ReadResults(file);
+    }
+
+    /// <summary>The same for a file the page sends (one the user opened from disk there).</summary>
+    public static JsonObject ReadResults(byte[] packed) => ReadResults(new MemoryStream(packed));
+
+    private static JsonObject ReadResults(Stream file)
+    {
         byte[] data;
-        using (var file = File.OpenRead(path))
         using (var gz = new GZipStream(file, CompressionMode.Decompress))
         using (var all = new MemoryStream())
         {
@@ -184,6 +192,9 @@ public static class StudioFiles
         yield return Path.Combine(pf86, "Google", "Chrome", "Application", "chrome.exe");
         yield return Path.Combine(local, "Google", "Chrome", "Application", "chrome.exe");
     }
+
+    /// <summary>Opens a document in its own program (Word, the PDF reader).</summary>
+    public static void OpenFile(string path) => TryShell(path);
 
     private static void TryShell(string target)
     {

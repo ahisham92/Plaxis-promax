@@ -85,6 +85,7 @@ internal sealed partial class Crew : IDisposable
     private readonly List<int> _reports = [];
     private readonly HashSet<int> _shareOffered = [];
     private readonly string _chatKey;
+    private readonly bool _main; // the main window's chat; another window's is reached by its own key only
     private Timer? _reportTimer, _clock;
     private bool _queued, _stopped;
     private double? _fiveHourSeen;
@@ -113,8 +114,9 @@ internal sealed partial class Crew : IDisposable
     /// The crew of <paramref name="conv"/>, reachable by the MCP server from now on. A chat opened from disk has no job
     /// running (those saved running are stopped, JobBoard.AfterReload).
     /// </summary>
-    public Crew(Action<Action> ui, Conversation conv, Func<ClaudeCli.Install?> install, CrewHost host)
+    public Crew(Action<Action> ui, Conversation conv, Func<ClaudeCli.Install?> install, CrewHost host, bool main = true)
     {
+        _main = main;
         _ui = ui;
         _conv = conv;
         _install = install;
@@ -132,11 +134,12 @@ internal sealed partial class Crew : IDisposable
     /// <summary>The MCP server reaches this chat's jobs (again after the chat's kind changed).</summary>
     public void Hook()
     {
+        ChatJobs.Boards.Set(_chatKey, Board, IsCoordinator, () => _ui(JobsChanged));
+        if (!_main) return;
         ChatJobs.Board = Board;
         ChatJobs.Coordinator = IsCoordinator;
         ChatJobs.Shown = _chatKey;
         ChatJobs.Changed = () => _ui(JobsChanged);
-        ChatJobs.Boards.Set(_chatKey, Board, IsCoordinator, () => _ui(JobsChanged));
     }
 
     /// <summary>The chat is left or the window closes: every job's process ends, and the MCP server no longer reaches the board.</summary>
