@@ -252,6 +252,12 @@ input[type=range] { accent-color: var(--accent); }
 .tbs .tb { height: 26px; }
 .ribbon .modes-group { margin-left: auto; border-right: 0; padding-right: 0; }
 .modes { padding: 0; gap: 0; }
+/* No room: the tools go on a second row, whole, instead of off the edge, where the mode tabs could not be reached. */
+.ribbon { flex-wrap: wrap; overflow-x: visible; row-gap: 3px; }
+.ribbon .group { flex: none; white-space: nowrap; }
+/* A long phase or object name is cut short in a panel's heading instead of running over the line below. */
+.panel-head { white-space: nowrap; }
+.panel-head .sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .mode-arrow { display: none; }
 .mode { flex-direction: row; height: 30px; min-width: 0; padding: 0 16px 0 20px; margin-left: -7px; border: 0; border-radius: 0; background: var(--tab); color: var(--text);
   font-weight: 600; font-size: 12px; gap: 6px; clip-path: polygon(0 0, calc(100% - 11px) 0, 100% 50%, calc(100% - 11px) 100%, 0 100%, 11px 50%); white-space: nowrap; }

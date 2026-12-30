@@ -24,6 +24,7 @@ import traceback
 
 PROTOCOL = 1
 MAX_LIST = 200
+MAX_ROWS = 1048575  # an Excel sheet's rows, less the headings
 
 _state = {
     "address": "localhost",
@@ -53,8 +54,14 @@ def _new_server(port):
             "(Settings > Plaxis Python)."
         )
     try:
-        return new_server(_state["address"], port, password=_state["password"])
-    except Exception as ex:  # plxscripting raises plain Exceptions for refused connections and bad passwords
+        s, g = new_server(_state["address"], port, password=_state["password"])
+        # new_server gives a server back even when nothing listens on the port or the password is wrong: only the
+        # first request fails. So ask for something here, or "connected" would mean nothing.
+        if not s.server_full_name:
+            raise Exception("the program on that port is not Plaxis")
+        dir(g)
+        return s, g
+    except Exception as ex:
         raise UserError(
             "Plaxis didn't answer on port {}: {}. In Plaxis Input, open Expert > Configure remote scripting server, "
             "start the server, and check the port and password.".format(port, _one_line(ex))
@@ -80,16 +87,43 @@ def _input():
     return _state["s_i"], _state["g_i"]
 
 
+def _fresh():
+    """
+    Forgets what plxscripting remembers. It keeps every value it has read until the next command goes through it, so
+    what the user changes in Plaxis by hand in between would never be seen: each request starts from Plaxis itself.
+    """
+    for server, top in ((_state["s_i"], _state["g_i"]), (_state["s_o"], _state["g_o"])):
+        if server is None:
+            continue
+        reset = getattr(server, "reset_caches", None)
+        if callable(reset):
+            reset()
+        if isinstance(getattr(top, "__dict__", {}).get("_attr_cache"), dict):
+            top._attr_cache = {}
+
+
+def _port_of(answer):
+    """The port in g_i.view's answer: a number, the number as text, or either in a list."""
+    if isinstance(answer, (list, tuple)) and answer:
+        answer = answer[0]
+    m = re.search(r"\d{2,5}", str(answer))
+    if not m:
+        raise UserError("Plaxis opened Output but gave no port to read it on: {}".format(_one_line(answer)))
+    return int(m.group(0))
+
+
 def _output_for(phase):
     """Opens Output on a phase (g_i.view) and connects to it; reused while the port stays the same."""
     s_i, g_i = _input()
     try:
-        port = int(g_i.view(phase))
+        port = _port_of(g_i.view(phase))
+    except UserError:
+        raise
     except Exception as ex:
         if _looks_disconnected(ex):
             raise
         # Name the phase and how it ended, not a bare "is it calculated?": Plaxis refuses a phase that has no results.
-        ended = _value_of(phase, "CalculationResult")
+        ended = _ended(phase)
         raise UserError("Plaxis didn't open Output for phase '{}' ({}). Calculate it first, or ask for a phase that ended OK{}.".format(
             _label(phase), "it ended: {}".format(ended) if ended not in (None, "") else "not calculated", _ok_list(g_i)))
     if _state["g_o"] is None or _state["output_port"] != port:
@@ -399,9 +433,10 @@ def op_create_soil_material(args):
     existing = [m for m in _safe(lambda: list(g_i.Materials), []) if _label(m) == name]
     if existing and not args.get("replace_existing"):
         raise UserError("A material named '{}' already exists. Pick another name, or pass replace_existing.".format(name))
-    mat = g_i.soilmat()
-    named = False
-    for key in NAME_PROPERTIES:
+    # Replacing changes the material that is there, so the soils that use it follow; a second one of the same name would not.
+    mat = existing[0] if existing else g_i.soilmat()
+    named = bool(existing)
+    for key in () if existing else NAME_PROPERTIES:
         try:
             mat.setproperties(key, name)
             named = True
@@ -414,7 +449,7 @@ def op_create_soil_material(args):
             mat.setproperties(key, value)
         except Exception as ex:
             refused[key] = _one_line(ex)
-    return {"material": _label(mat), "named": named, "set": [k for k in props if k not in refused], "refused": refused}
+    return {"material": _label(mat), "named": named, "replaced": bool(existing), "set": [k for k in props if k not in refused], "refused": refused}
 
 
 def op_create_boreholes(args):
@@ -486,7 +521,7 @@ def op_list_phases(args):
     for p in _safe(lambda: list(g_i.Phases), [])[:MAX_LIST]:
         row = {"label": _label(p)}
         for f in PHASE_FIELDS:
-            v = _value_of(p, f)
+            v = _ended(p) if f == "CalculationResult" else _value_of(p, f)
             if v is not None:
                 row[f] = v
         out.append(row)
@@ -521,10 +556,27 @@ def op_add_phase(args):
     return {"phase": _label(phase), "after": _label(previous), "refused": refused}
 
 
-def _ended_ok(phase):
-    """True when the phase's last calculation ended OK (Plaxis gives the result as a word or as its number)."""
+def _ended(phase):
+    """How the phase's last calculation ended, as a word: "OK", or Plaxis's own word for anything else."""
     v = _value_of(phase, "CalculationResult")
-    return str(v).strip().lower() in ("ok", "1")
+    return "OK" if str(v).strip().lower() in ("ok", "1") else v
+
+
+def _ended_ok(phase):
+    return _ended(phase) == "OK"
+
+
+def _phase_in(phases, phase):
+    """
+    The same phase in Output's list. By its internal Name first (Phase_3), which Plaxis keeps unique: two phases can
+    share the name the user sees, and matching on that would give one phase the other's results.
+    """
+    for key in ("Name", "Identification"):
+        wanted = _value_of(phase, key)
+        same = [p for p in phases if wanted not in (None, "") and _value_of(p, key) == wanted]
+        if len(same) == 1 or (same and key == "Name"):
+            return same[0]
+    return None
 
 
 def _last_calculated(g_i):
@@ -555,8 +607,8 @@ def op_calculate(args):
     """
     Calculates (the named phases, or every phase set to calculate) and reads back how each phase ended.
     stored_steps: the steps kept per phase (1 for a big model: only the last step, so the files stay small).
-    one_by_one: one phase at a time, saving after each, and stopping at the first that fails, so a long run keeps
-    what it has done.
+    one_by_one: one phase at a time, saving after each. A phase that fails stops only the phases that build on it, so
+    a long run keeps what it has done and does what it can.
     """
     s_i, g_i = _input()
     names = args.get("phases") or []
@@ -582,31 +634,58 @@ def op_calculate(args):
     started = time.time()
     if args.get("one_by_one"):
         order = [p for p in all_phases if p in wanted]
-        done = []
+        parents = {id(p): _safe(lambda p=p: p.PreviousPhase.value, None) for p in all_phases}
+        done, failed, left = [], [], []
+
+        def follows_a_failure(p):
+            """Whether p starts from a phase that failed in this run, directly or further back."""
+            seen = []
+            while p is not None and p not in seen:
+                if p in failed:
+                    return True
+                seen.append(p)
+                p = parents.get(id(p))
+            return False
+
+        def finish(p, began, ended, problem=None):
+            row = {"phase": _label(p), "ended": ended, "seconds": round(time.time() - began, 1)}
+            if problem:
+                row["problem"] = problem
+            done.append(row)
+
         for p in order:
+            # A failed phase stops only the phases that build on it: a safety phase that fails says nothing about the
+            # next excavation stage, and an overnight run should not lose the rest of the night to it.
+            if follows_a_failure(p):
+                left.append(p)
+                continue
             for q in order:
                 _safe(lambda q=q: _set(q, "ShouldCalculate", q is p), None)
             began = time.time()
             try:
                 g_i.calculate()
             except Exception as ex:
-                done.append({"phase": _label(p), "ended": "failed", "seconds": round(time.time() - began, 1), "problem": _one_line(ex)})
-                result["stopped_at"] = _label(p)
-                break
+                if _looks_disconnected(ex):
+                    raise UserError("Plaxis closed while it calculated '{}' ({}). Finished before that, and saved after each: {}. Open the project again and calculate the rest.".format(
+                        _label_or(p, "a phase"), _one_line(ex), ", ".join("{} {}".format(d["phase"], d["ended"]) for d in done) or "none"))
+                finish(p, began, "failed", _one_line(ex))
+                failed.append(p)
+                continue
             ok = _ended_ok(p)
-            done.append({"phase": _label(p), "ended": "OK" if ok else str(_value_of(p, "CalculationResult")), "seconds": round(time.time() - began, 1)})
+            finish(p, began, str(_ended(p)))
+            if not ok:
+                failed.append(p)
             if args.get("save", True):
                 saved = _safe(lambda: g_i.save() or True, False)
                 if not saved:
                     result["not_saved"] = "The project could not be saved after {} (has it a file yet?).".format(_label(p))
-            if not ok:
-                result["stopped_at"] = _label(p)
-                break
-        left = [_label(p) for p in order[len(done):]]
         # The phases not reached stay marked, so the next run carries on from there.
-        for p in order[len(done):]:
+        for p in left:
             _safe(lambda p=p: _set(p, "ShouldCalculate", True), None)
-        result.update({"one_by_one": done, "not_calculated": left})
+        if failed:
+            result["stopped_at"] = _label(failed[0])
+            result["failed"] = [_label(p) for p in failed]
+        result.update({"one_by_one": done, "not_calculated": [_label(p) for p in left]})
     else:
         result["answer"] = _label_any(g_i.calculate())
         if args.get("save"):
@@ -657,10 +736,7 @@ def op_results_to_excel(args):
     problems = []
     for phase in phases_in:
         target = _label(phase)
-        phase_out = None
-        for p in out_phases:
-            if target in (_label(p), _value_of(p, "Identification"), _value_of(p, "Name")):
-                phase_out = p
+        phase_out = _phase_in(out_phases, phase)
         if phase_out is None:
             problems.append("{}: not in Output (calculate it first)".format(target))
             continue
@@ -669,9 +745,7 @@ def op_results_to_excel(args):
             title = spec["type"] + (" · " + spec["object"] if spec["object"] else "")
             try:
                 rt = _result_type(g_o, spec["type"])
-                obj = _resolve_output_object(g_o, spec["object"])
-                raw = g_o.getresults(obj, phase_out, rt, spec["location"]) if obj is not None else g_o.getresults(phase_out, rt, spec["location"])
-                values = [float(v) for v in raw]
+                values = _read_results(g_o, _output_objects(g_o, spec["object"]), phase_out, rt, spec["location"])
             except UserError as ex:
                 problems.append("{} / {}: {}".format(target, title, ex))
                 continue
@@ -685,7 +759,10 @@ def op_results_to_excel(args):
             else:
                 summary.append([target, spec["type"], spec["object"], spec["location"], 0, "", "", ""])
         rows = [headers]
-        for i in range(max((len(v) for v in data), default=0)):
+        longest = max((len(v) for v in data), default=0)
+        if longest > MAX_ROWS:
+            problems.append("{}: Excel holds {} rows; the last {} are left out (the figures are of all of them)".format(target, MAX_ROWS, longest - MAX_ROWS))
+        for i in range(min(longest, MAX_ROWS)):
             rows.append([v[i] if i < len(v) else "" for v in data])
         sheets.append((target, rows))
     if len(summary) == 1:
@@ -772,19 +849,15 @@ def op_get_results(args):
     phase_in = (_last_calculated(g_i) if args.get("phase") in (None, "", "last") else None) or _phase(g_i, args.get("phase"))
     s_o, g_o = _output_for(phase_in)
     target = _label(phase_in)
-    phase_out = None
-    for p in _safe(lambda: list(g_o.Phases), []):
-        if target in (_label(p), _value_of(p, "Identification"), _value_of(p, "Name")):
-            phase_out = p
+    phase_out = _phase_in(_safe(lambda: list(g_o.Phases), []), phase_in)
     if phase_out is None:
         raise UserError("Output has no phase '{}' (calculate it first).".format(target))
     location = args.get("location") or "node"
-    obj = _resolve_output_object(g_o, args.get("object"))
+    parts = _output_objects(g_o, args.get("object"))
     columns = {}
     for path in args.get("result_types") or ["Soil.Utot"]:
         rt = _result_type(g_o, path)
-        values = g_o.getresults(obj, phase_out, rt, location) if obj is not None else g_o.getresults(phase_out, rt, location)
-        columns[path] = [float(v) for v in values]
+        columns[path] = _read_results(g_o, parts, phase_out, rt, location)
     figures = {}
     for path, values in columns.items():
         if values:
@@ -793,6 +866,8 @@ def op_get_results(args):
         else:
             figures[path] = {"count": 0}
     result = {"phase": target, "location": location, "object": args.get("object"), "figures": figures}
+    if len(parts) > 1:
+        result["parts"] = [_label(p) for p in parts]
     first = min(int(args.get("first") or 0), 50)
     if first:
         result["first"] = {path: values[:first] for path, values in columns.items()}
@@ -809,14 +884,37 @@ def op_get_results(args):
     return result
 
 
-def _resolve_output_object(g_o, name):
+def _output_objects(g_o, name):
+    """
+    A structure in Output by name. Plaxis cuts a structure where others cross it, so Plate_1 can be Plate_1_1,
+    Plate_1_2... there: those parts together are what was asked. No name: [] (the whole model).
+    """
     if not name:
-        return None
+        return []
+    known, parts = [], []
+    part = re.compile(re.escape(str(name)) + r"(_\d+)+$", re.IGNORECASE)
     for collection in COLLECTIONS:
+        if collection in ("Phases", "Materials"):
+            continue
         for item in _safe(lambda: list(getattr(g_o, collection)), []):
-            if _label(item) == name:
-                return item
-    raise UserError("Output has no object named '{}'.".format(name))
+            label = str(_label(item))
+            if label == name:
+                return [item]
+            if part.match(label) and label not in [str(_label(p)) for p in parts]:
+                parts.append(item)
+            if len(known) < 40:
+                known.append(label)
+    if parts:
+        return parts
+    raise UserError("Output has no object named '{}'. It has: {}.".format(name, ", ".join(known) or "none"))
+
+
+def _read_results(g_o, parts, phase, rt, location):
+    """The values of one result type, of the whole model or of the parts one after the other."""
+    read = _ppm().all_values
+    if not parts:
+        return [float(v) for v in read(g_o.getresults(phase, rt, location))]
+    return [float(v) for part in parts for v in read(g_o.getresults(part, phase, rt, location))]
 
 
 # ---- Helpers ------------------------------------------------------------------------------------------------------
@@ -827,7 +925,10 @@ _NOT_PLAIN = object()
 def _safe(fn, fallback):
     try:
         return fn()
-    except Exception:
+    except Exception as ex:
+        # Plaxis closed or crashed: an empty list here would read as "the model is empty".
+        if _looks_disconnected(ex):
+            raise
         return fallback
 
 
@@ -835,7 +936,7 @@ def _members(obj):
     return sorted(n for n in _safe(lambda: dir(obj), []) if not n.startswith("_") and n not in _PY_NOISE)
 
 
-_PY_NOISE = {"attr_cache", "get_cmd_line_repr", "get_equivalent", "selection", "value", "echo", "info", "commands"}
+_PY_NOISE = {"attr_cache", "enum_dict", "strvalue", "set_stagedIP_value", "reset_cache", "get_cmd_line_repr", "get_equivalent", "selection", "value", "echo", "info", "commands"}
 
 
 def _is_listable(obj):
@@ -855,6 +956,9 @@ def _value_of(obj, name):
         return None
     if hasattr(member, "value"):
         v = _safe(lambda: member.value, None)
+        # A choice (DeformCalcType, SoilModel...) is a number in Plaxis: give its word, which says something.
+        if isinstance(v, int) and hasattr(type(member), "strvalue"):
+            v = _safe(lambda: member.strvalue, v)
         plain = _plain(v)
         return plain if plain is not _NOT_PLAIN else _label(v)
     plain = _plain(member)
@@ -874,6 +978,14 @@ def _label(obj):
     return _safe(lambda: repr(obj), "?")
 
 
+def _label_or(obj, fallback):
+    """The object's name when Plaxis can still be asked for it."""
+    try:
+        return _label(obj)
+    except Exception:
+        return fallback
+
+
 def _label_any(value):
     if isinstance(value, (list, tuple)):
         return [_label_any(v) for v in list(value)[:MAX_LIST]]
@@ -884,6 +996,7 @@ def _label_any(value):
 
 def _set(obj, name, value):
     member = getattr(obj, name)
+    value = _ppm().choice(member, value)
     if hasattr(member, "set"):
         member.set(value)
     else:
@@ -920,7 +1033,9 @@ def _hint(ex, namespace):
 
 def _ppm():
     """The Modeller's builder (ppm_build.py), which ships beside this worker."""
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
     import ppm_build
     return ppm_build
 
@@ -956,7 +1071,7 @@ def op_build_model(args):
 def _phase_info(g_i):
     out = []
     for p in _safe(lambda: list(g_i.Phases), []):
-        row = {"name": _value_of(p, "Identification") or _label(p), "ended": "OK" if _ended_ok(p) else str(_value_of(p, "CalculationResult"))}
+        row = {"name": _value_of(p, "Identification") or _label(p), "plaxis": _value_of(p, "Name"), "ended": str(_ended(p))}
         for key, path in (("calc", "DeformCalcType"), ("previous", "PreviousPhase")):
             v = _value_of(p, path)
             if v is not None:
@@ -981,8 +1096,8 @@ def op_export_results(args):
     if not phases:
         raise UserError("The project has no phases.")
     info = _phase_info(g_i)
-    # Output is opened on the last phase that ended OK: the last phase of the list may never have been calculated (a
-    # one-by-one run stops at the first phase that fails), and opening Output on it would lose every result.
+    # Output is opened on the last phase that ended OK: the last phase of the list may never have been calculated (a run
+    # can end at a phase that failed), and opening Output on it would lose every result.
     shown = _last_calculated(g_i)
     if shown is None:
         raise UserError("No phase ended OK, so there are no results to read yet. How the phases ended: {}.".format(
@@ -1012,6 +1127,7 @@ def handle(request):
     if fn is None:
         return {"id": rid, "ok": False, "error": "Unknown op '{}'.".format(op)}
     try:
+        _fresh()
         return {"id": rid, "ok": True, "result": fn(request.get("args") or {})}
     except UserError as ex:
         return {"id": rid, "ok": False, "error": str(ex)}
@@ -1026,7 +1142,7 @@ def handle(request):
 
 def _looks_disconnected(ex):
     text = (type(ex).__name__ + " " + str(ex)).lower()
-    return any(w in text for w in ("connectionerror", "connection refused", "max retries", "connection aborted", "remotedisconnected"))
+    return any(w in text for w in ("connectionerror", "connection refused", "max retries", "connection aborted", "remotedisconnected", "connection broken", "forcibly closed"))
 
 
 def main():

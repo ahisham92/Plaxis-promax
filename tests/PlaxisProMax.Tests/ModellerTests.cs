@@ -86,6 +86,14 @@ internal static class ModellerTests
         check("modeller: Plaxis starts with its scripting server on a given port and password",
             PlaxisRun.ServerArguments(10000, "ab12") == "--AppServerPort=10000 --AppServerPassword=ab12", "");
 
+        PlaxisOutputs.Entry[] running =
+        [
+            new(4, 0, "explorer.exe"), new(10, 4, "Plaxis2DXInput.exe"), new(11, 10, "Plaxis2DXOutput.exe"), new(12, 10, "helper.exe"),
+            new(13, 12, "Plaxis2DOutput.exe"), new(14, 4, "Plaxis3DOutput.exe"), new(15, 10, "PlaxisKernel.exe"),
+        ];
+        check("modeller: a run closes the Output its own Input opened, and never the user's",
+            PlaxisOutputs.StartedBy(10, running).SequenceEqual([11, 13]), string.Join(", ", PlaxisOutputs.StartedBy(10, running)));
+
         // Server
         var server = new StudioServer(new StudioSession(() => null, "worker.py"));
         server.Start();

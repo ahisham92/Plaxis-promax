@@ -220,7 +220,7 @@ public sealed class ToolRegistry
         new WorkerTool("list_phases", "The phases with their previous phase, calculation type, whether they will be calculated, and how they ended.", "{}", [], false),
         new WorkerTool("get_results", "Results of a calculated phase from Output: figures (count, min, max, mean, max_abs) for each result type, the first values, " +
             "and every value to a CSV file when csv_path is given. Result types are paths under ResultTypes: Soil.Utot, Soil.Ux, Plate.M2D, Plate.Nx2D, " +
-            "NodeToNodeAnchor.AnchorForce2D. object: a structure's name for its own results.",
+            "NodeToNodeAnchor.AnchorForce2D. object: a structure's name for its own results; a structure Plaxis cut into parts (Plate_1_1, Plate_1_2) gives all of them for Plate_1.",
             """{"phase":{"type":"string","description":"Phase name; empty for the last."},"result_types":{"type":"array","items":{"type":"string"}},"location":{"type":"string","enum":["node","stresspoint"]},"object":{"type":"string"},"first":{"type":"integer"},"csv_path":{"type":"string"}}""",
             [], false, 600),
         new WorkerTool("results_to_excel", "Many results in one go, to one Excel file: every asked result type for every asked phase (default: all calculated " +
@@ -238,7 +238,7 @@ public sealed class ToolRegistry
             """{"xmin":{"type":"number"},"ymin":{"type":"number"},"xmax":{"type":"number"},"ymax":{"type":"number"}}""", ["xmin", "ymin", "xmax", "ymax"], true),
         new WorkerTool("create_soil_material", "A soil material with its properties by Plaxis's names (inspect an existing material to read them). " +
             "Says which properties Plaxis refused.",
-            """{"name":{"type":"string"},"model":{"description":"SoilModel as Plaxis takes it (number or name)."},"properties":{"type":"object","description":"Property name to value, e.g. gammaUnsat, gammaSat, Eref, nu, cref, phi."},"replace_existing":{"type":"boolean"}}""",
+            """{"name":{"type":"string"},"model":{"description":"SoilModel as Plaxis takes it (number or name)."},"properties":{"type":"object","description":"Property name to value, e.g. gammaUnsat, gammaSat, ERef, nu, cRef, phi."},"replace_existing":{"type":"boolean","description":"Change the material of this name that is there; the soils using it follow."}}""",
             ["name"], true),
         new WorkerTool("create_boreholes", "Boreholes with soil layers from a borehole log: each with x (and y in 3D), top level, water head, and layers top-down " +
             "by bottom level and material name. The first borehole makes the layers when there are none.",
@@ -249,9 +249,9 @@ public sealed class ToolRegistry
         new WorkerTool("add_phase", "A new phase after another (by name; empty for the last), with its name and settings by Plaxis's names (DeformCalcType, ...).",
             """{"after":{"type":"string"},"name":{"type":"string"},"settings":{"type":"object"}}""", [], true),
         new WorkerTool("calculate", "Calculates the named phases (or every phase set to calculate) and reports how each phase ended. Can take long. " +
-            "For a big model or a long run: one_by_one calculates one phase at a time, saves the project after each and stops at the first that fails " +
-            "(the rest stay marked, so the next call carries on); stored_steps 1 keeps only each phase's last step, so the files stay small.",
-            """{"phases":{"type":"array","items":{"type":"string"}},"one_by_one":{"type":"boolean","description":"One phase at a time, saving after each, stopping at the first failure."},"stored_steps":{"type":"integer","description":"Steps kept per phase (MaxStepsStored); 1 for big models."},"save":{"type":"boolean","description":"Save after calculating (one_by_one saves after each phase unless false)."}}""",
+            "For a big model or a long run: one_by_one calculates one phase at a time, saves the project after each; a phase that fails stops only the phases that build on it " +
+            "(those stay marked, so the next call carries on); stored_steps 1 keeps only each phase's last step, so the files stay small.",
+            """{"phases":{"type":"array","items":{"type":"string"}},"one_by_one":{"type":"boolean","description":"One phase at a time, saving after each; a failure stops only the phases that build on it."},"stored_steps":{"type":"integer","description":"Steps kept per phase (MaxStepsStored); 1 for big models."},"save":{"type":"boolean","description":"Save after calculating (one_by_one saves after each phase unless false)."}}""",
             [], true, 24 * 3600),
         new WorkerTool("undo", "Undoes the last Plaxis steps (Plaxis's own undo).", """{"steps":{"type":"integer"}}""", [], true, 60),
         // Projects

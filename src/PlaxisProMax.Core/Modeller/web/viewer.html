@@ -9,6 +9,7 @@
   .body { grid-template-columns: 38px 1fr 270px 340px; }
   .body.no-pmx { grid-template-columns: 38px 1fr 270px; }
   .body.no-pmx #pmx { display: none; }
+  @media (max-width: 1250px) { .body { grid-template-columns: 38px 1fr 220px 270px; } .body.no-pmx { grid-template-columns: 38px 1fr 230px; } }
   .vx { display: flex; flex-direction: column; min-height: 0; height: 100%; }
   .vx > section { display: flex; flex-direction: column; min-height: 0; }
   .vx > section + section { border-top: 1px solid var(--border); }
@@ -200,12 +201,13 @@ function fit() {
     if (ui.view3d === "3d") v3.fit([c.xmin, c.ymin, c.zmin ?? -30], [c.xmax, c.ymax, 0]);
     else { const r = planeRect(); v2.fit(r[0], r[1], r[2], r[3], 70); }
   } else v2.fit(c.xmin, c.ymin ?? -30, c.xmax, Math.max(c.ymax ?? 0, ...((pack.model.boreholes || []).map((b) => b.top ?? 0))), 70);
-  if (!using3D() && v2.w > 700) {
+  if (!using3D() && v2.w > 420) {
+    const pad = v2.w > 700 ? 100 : 24;
     // Leave the left-hand side to the legend (where PLAXIS Output has it), so it never covers the model.
     const r = is3D() ? planeRect() : [c.xmin, c.ymin ?? -30, c.xmax, Math.max(c.ymax ?? 0, ...((pack.model.boreholes || []).map((b) => b.top ?? 0)))];
     const wm = Math.max(r[2] - r[0], 1e-6), hm = Math.max(r[3] - r[1], 1e-6), room = v2.w - 250;
-    v2.s = Math.min(v2.s, (room - 100) / wm);
-    v2.ox = 250 + 50 + (room - 100 - wm * v2.s) / 2 - r[0] * v2.s;
+    v2.s = Math.min(v2.s, (room - pad) / wm);
+    v2.ox = 250 + pad / 2 + (room - pad - wm * v2.s) / 2 - r[0] * v2.s;
     v2.oy = (v2.h + hm * v2.s) / 2 + r[1] * v2.s;
   }
   fitted = true; draw();
@@ -440,7 +442,8 @@ function plateLegend(p, t) {
   return rows.length ? { title: t.label, unit: t.unit, rows } : { title: t.label, note: "No plate in this phase" };
 }
 function drawLegend(ctx, L) {
-  const w = 214, x = 14, y = 48; // on the left of the plot, as PLAXIS Output has it
+  // On the left of the plot, as PLAXIS Output has it, and under the title however many lines that takes.
+  const w = 214, x = 14, y = Math.max(48, $("#hud").offsetTop + $("#hud").offsetHeight + 8);
   let h = 54 + (L.lv ? (L.lv.length) * 15 : 0) + (L.rows ? L.rows.length * 17 : 0) + (L.big != null ? 18 : 0) + (L.count != null ? 18 : 0) + (L.note ? 18 : 0) + (L.lv ? 34 : 0);
   ctx.save();
   ctx.fillStyle = PP.isDark() ? "rgba(50,55,63,.95)" : "rgba(255,255,255,.96)"; ctx.strokeStyle = PP.css("--border-subtle"); ctx.lineWidth = 1;
@@ -732,7 +735,7 @@ function renderSide() {
 }
 // ---- The ProMax panel (the chat, when the Viewer was opened from Plaxis ProMax) -----------------------------------
 const PM = PP.promax({ api: API, sample: window.PPM_PROMAX });
-let pmxOn = !!(API || window.PPM_PROMAX); try { if (pmxOn) pmxOn = localStorage.getItem("ppm-pmx") !== "off"; } catch (e) { }
+let pmxOn = !!(API || window.PPM_PROMAX); try { if (pmxOn) pmxOn = PP.panelOpen("ppm-pmx"); } catch (e) { }
 function togglePmx() { pmxOn = !pmxOn; try { localStorage.setItem("ppm-pmx", pmxOn ? "on" : "off"); } catch (e) { } $("#body").classList.toggle("no-pmx", !pmxOn); renderRibbon(); requestAnimationFrame(() => draw()); }
 function renderLeft() {
   const L = $("#left"); L.innerHTML = "";

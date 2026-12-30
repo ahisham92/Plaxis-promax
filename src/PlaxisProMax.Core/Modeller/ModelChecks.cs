@@ -154,6 +154,11 @@ public static class ModelChecks
             if (p["active"] is JsonObject active)
                 foreach (var kv in active)
                     if (!known.Contains(kv.Key)) Warn($"Phase '{Str(p, "name")}' switches '{kv.Key}', which is not in the model.", Str(p, "id"));
+        var anchors = structs.Where(s => Str(s, "type") is "anchor" or "fixedanchor").Select(s => Str(s, "id") ?? "").ToHashSet(StringComparer.Ordinal);
+        foreach (var p in phases)
+            if (p["prestress"] is JsonObject prestress)
+                foreach (var kv in prestress)
+                    if (!anchors.Contains(kv.Key)) Warn($"Phase '{Str(p, "name")}' prestresses '{kv.Key}', which is not an anchor in the model.", Str(p, "id"));
         foreach (var s in structs.Where(s => Str(s, "type") is not "polygon"))
             if (phases.Count > 1 && !phases.Skip(1).Any(p => (p["active"] as JsonObject)?[Str(s, "id") ?? ""]?.GetValue<bool>() == true) && (phases[0]["active"] as JsonObject)?[Str(s, "id") ?? ""]?.GetValue<bool>() != true)
                 Info($"'{Str(s, "name")}' is never switched on in a phase.", Str(s, "id"));

@@ -35,7 +35,7 @@ internal static class SystemPrompt
         - Results: give the figures that answer the question (maximum displacement, bending moment, anchor force, safety
           factor) with units and the phase. Files the user wants to keep go to Documents\Plaxis ProMax.
         - Big models and long calculations: calculate with one_by_one, so the project is saved after each phase and a
-          phase that fails stops the run with the rest still marked; with stored_steps 1 the files stay small (keep more
+          phase that fails stops only the phases that build on it, which stay marked; with stored_steps 1 the files stay small (keep more
           only when the user wants the steps in between, as for curves or a safety analysis). Results for a report or
           Excel: one results_to_excel call for every phase and result type together, not get_results once per value.
         - Attached files: the message lists each with what it is. A Word, Excel or PowerPoint file's text comes with

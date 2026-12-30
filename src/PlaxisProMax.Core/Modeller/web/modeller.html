@@ -9,6 +9,7 @@
   .body { grid-template-columns: 290px 38px 1fr 340px; }
   .body.no-pmx { grid-template-columns: 290px 38px 1fr; }
   .body.no-pmx #pmx { display: none; }
+  @media (max-width: 1250px) { .body { grid-template-columns: 240px 38px 1fr 270px; } .body.no-pmx { grid-template-columns: 240px 38px 1fr; } }
   .soilcol { display: flex; gap: 14px; padding: 4px 0; }
   .soilcol .col { width: 46px; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; display: flex; flex-direction: column; }
   .soilcol .col div { border-bottom: 1px solid rgba(0,0,0,.18); }
@@ -737,7 +738,7 @@ function deleteSel() {
     model.waterlevels = model.waterlevels.filter((s) => s.id !== id);
     if (mat(id)) { model.materials = model.materials.filter((m) => m.id !== id); for (const s of model.structures) if (s.material === id) s.material = null; }
     if (phaseOf(id) && model.phases[0].id !== id) { const p = phaseOf(id); for (const q of model.phases) if (q.parent === id) q.parent = p.parent; model.phases = model.phases.filter((q) => q.id !== id); ui.phase = p.parent || model.phases[0].id; }
-    for (const p of model.phases) { delete p.active[id]; if (p.loads) delete p.loads[id]; if (p.water === id) delete p.water; }
+    for (const p of model.phases) { delete p.active[id]; if (p.loads) delete p.loads[id]; if (p.prestress) delete p.prestress[id]; if (p.water === id) delete p.water; }
     model.mesh.refine = (model.mesh.refine || []).filter((r) => r.object !== id);
     ui.sel = null;
   });
@@ -791,7 +792,7 @@ function renderSide() {
 }
 // ---- The ProMax panel and the command line ------------------------------------------------------------------------
 const PM = PP.promax({ api: API, sample: window.PPM_PROMAX });
-let pmxOn = true; try { pmxOn = localStorage.getItem("ppm-pmx") !== "off"; } catch (e) { }
+let pmxOn = true; try { pmxOn = PP.panelOpen("ppm-pmx"); } catch (e) { }
 const pmxShown = () => pmxOn;
 function togglePmx() { pmxOn = !pmxOn; try { localStorage.setItem("ppm-pmx", pmxOn ? "on" : "off"); } catch (e) { } $("#body").classList.toggle("no-pmx", !pmxOn); renderRibbon(); requestAnimationFrame(() => draw()); }
 function setMode(m) { ui.mode = m; ui.draft = []; ui.tool = "select"; if (m === "mesh" && !ui.mesh) meshPreview(); setTool("select"); renderAll(); }
@@ -892,6 +893,7 @@ function structProps(p, s) {
   p.append(el("div.sec", s.type === "polygon" ? "Soil polygon" : "Object"), prop("Name", "", text(s.name, (v) => s.name = v)));
   const kind = MAT_FOR[s.type];
   if (kind) p.append(prop("Material", "", select(s.material, [[null, s.type === "polygon" ? "From the boreholes" : "None"], ...model.materials.filter((m) => m.kind === kind).map((m) => [m.id, m.name])], (v) => s.material = v)));
+  if (ui.mode === "stages") { phaseObjectProps(p, s); prestressProps(p, s); p.append(el("div.sec", "Shape")); }
   if (s.type === "plate" && !is3D()) p.append(prop("Interfaces both sides", "", check(s.interfaces, (v) => s.interfaces = v)));
   if (s.type === "interface") p.append(prop("Side", "", select(s.side || "positive", [["positive", "Positive"], ["negative", "Negative"]], (v) => s.side = v)));
   if (s.type === "lineload") p.append(el("div.sec", "Load"), prop("qx", "kN/m/m", num(s.qx, (v) => s.qx = v)), prop(is3D() ? "qz" : "qy", "kN/m/m", num(is3D() ? s.qz : s.qy, (v) => is3D() ? s.qz = v : s.qy = v)));
@@ -899,7 +901,7 @@ function structProps(p, s) {
   if (s.type === "surfaceload") p.append(el("div.sec", "Load"), prop("σz", "kN/m²", num(s.qz, (v) => s.qz = v)));
   if (s.type === "fixedanchor") p.append(prop("Angle", "°", num(s.angle, (v) => s.angle = v)), prop("Equivalent length", "m", num(s.length, (v) => s.length = v)));
   if (is3D() && (s.type === "plate" || s.type === "polygon")) p.append(prop(s.type === "plate" ? "Depth below top" : "Depth", "m", num(s.depth, (v) => s.depth = v)));
-  p.append(el("div.sec", "Points"));
+  if (ui.mode !== "stages") p.append(el("div.sec", "Points"));
   s.points.forEach((pt, i) => {
     const row = el("div.row", el("label", "Point " + (i + 1)), el("div", { style: { display: "grid", gridTemplateColumns: `repeat(${pt.length},1fr)`, gap: "4px" } },
       ...pt.map((v, k) => el("input", { type: "number", step: "any", value: v, title: "xyz"[k], onchange: (e) => change(() => { s.points[i][k] = +e.target.value; }) }))));
@@ -909,7 +911,6 @@ function structProps(p, s) {
   if (s.type === "polygon" && !is3D()) p.append(prop("Area", "m²", el("span", fmt(Math.abs(PP.area(s.points)), 3))));
   const ref = (model.mesh.refine || []).find((r) => r.object === s.id);
   p.append(el("div.sec", "Mesh"), prop("Coarseness factor", "", num(ref ? ref.factor : null, (v) => { model.mesh.refine = (model.mesh.refine || []).filter((r) => r.object !== s.id); if (v != null) model.mesh.refine.push({ object: s.id, factor: v }); }, { placeholder: "1 (as the mesh)", step: "0.05" })));
-  if (ui.mode === "stages") phaseObjectProps(p, s);
 }
 function phaseObjectProps(p, s) {
   const ph = phaseOf(ui.phase);
@@ -919,6 +920,14 @@ function phaseObjectProps(p, s) {
     const keys = s.type === "lineload" ? (is3D() ? ["qx", "qz"] : ["qx", "qy"]) : s.type === "pointload" ? (is3D() ? ["fx", "fz"] : ["fx", "fy"]) : ["qz"];
     for (const k of keys) p.append(prop(k + " in this phase", "", num(now[k] ?? s[k], (v) => { ph.loads = ph.loads || {}; ph.loads[s.id] = { ...(ph.loads[s.id] || {}), [k]: v }; })));
   }
+}
+function prestressProps(p, s) {
+  const ph = phaseOf(ui.phase);
+  if (ph === model.phases[0] || !["anchor", "fixedanchor"].includes(s.type)) return;
+  p.append(prop("Prestress force", "kN", num((ph.prestress || {})[s.id], (v) => {
+    ph.prestress = { ...(ph.prestress || {}) };
+    if (v == null) delete ph.prestress[s.id]; else ph.prestress[s.id] = v;
+  }, { placeholder: "none in this phase", title: "The force the anchor is stressed to in this phase. Tension is positive." })));
 }
 function waterProps(p, w) {
   p.append(el("div.sec", "Water level"), prop("Name", "", text(w.name, (v) => w.name = v)));
@@ -1169,7 +1178,7 @@ function calculateDialog() {
     body.append(el("div.form-grid",
       el("label", "Plaxis"), sel,
       el("label", "Steps kept per phase"), el("input.field", { type: "number", min: 1, value: opts.stored_steps, onchange: (e) => opts.stored_steps = +e.target.value }),
-      el("label", "Phase by phase"), el("label", el("input", { type: "checkbox", checked: opts.one_by_one, onchange: (e) => opts.one_by_one = e.target.checked }), " save after each phase and stop at the first that fails"),
+      el("label", "Phase by phase"), el("label", el("input", { type: "checkbox", checked: opts.one_by_one, onchange: (e) => opts.one_by_one = e.target.checked }), " save after each phase; a phase that fails stops only those that build on it"),
       el("label", "After the run"), el("label", el("input", { type: "checkbox", checked: opts.keep_open, onchange: (e) => opts.keep_open = e.target.checked }), " keep Plaxis open (the licence stays in use)")));
     const tick = (set, key, label) => el("label", { style: { display: "inline-flex", gap: "6px", alignItems: "center", marginRight: "14px", whiteSpace: "nowrap" } },
       el("input", { type: "checkbox", checked: set.has(key), onchange: (e) => { e.target.checked ? set.add(key) : set.delete(key); } }), label);

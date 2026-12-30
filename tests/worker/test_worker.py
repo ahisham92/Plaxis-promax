@@ -72,10 +72,10 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(call("explode")["ok"])
 
     def test_material_named_and_refused_properties_listed(self):
-        r = call("create_soil_material", name="Sand", model=3, properties={"gammaUnsat": 17, "Eref": 30000, "phiBogus": 30})["result"]
+        r = call("create_soil_material", name="Sand", model=3, properties={"gammaUnsat": 17, "ERef": 30000, "phiBogus": 30})["result"]
         self.assertEqual(r["material"], "Sand")
         self.assertTrue(r["named"])
-        self.assertEqual(sorted(r["set"]), ["Eref", "SoilModel", "gammaUnsat"])
+        self.assertEqual(sorted(r["set"]), ["ERef", "SoilModel", "gammaUnsat"])
         self.assertIn("phiBogus", r["refused"])
         again = call("create_soil_material", name="Sand")
         self.assertFalse(again["ok"])
@@ -203,6 +203,75 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("these did: Initial phase, Wall, Dredge, Anchor", last["error"])
         failed = call("get_results", phase="Dredge fails")["error"]
         self.assertIn("it ended: Failed", failed)
+
+    def test_a_port_where_nothing_listens_is_not_connected(self):
+        # The real new_server gives a server back all the same, so "connected" has to be shown by an answer.
+        answer = call("connect", input_port=10555, password="secret")
+        self.assertFalse(answer["ok"], answer)
+        self.assertIn("10555", answer["error"])
+
+    def test_a_change_made_by_hand_in_plaxis_is_seen(self):
+        phase = easy.MODEL.Phases[0]
+        self.assertEqual(call("status")["result"]["phases"], ["Initial phase"])
+        phase._props["Identification"].real = "Renamed in Plaxis"
+        self.assertEqual(call("status")["result"]["phases"], ["Renamed in Plaxis"])
+
+    def test_plaxis_closed_is_said_and_never_looks_like_an_empty_model(self):
+        easy.MODEL.gone = True
+        for op in ("status", "list_model", "list_phases", "snapshot"):
+            answer = call(op)
+            self.assertFalse(answer["ok"], op)
+            self.assertIn("Lost the connection to Plaxis", answer["error"])
+
+    def test_a_crash_while_calculating_says_what_was_finished(self):
+        self._three_phases()
+        call("add_phase", name="Crash here")
+        answer = call("calculate", one_by_one=True)
+        self.assertFalse(answer["ok"])
+        self.assertIn("Plaxis closed while it calculated", answer["error"])
+        self.assertIn("Anchor OK", answer["error"])
+
+    def test_a_failed_phase_stops_only_what_builds_on_it(self):
+        self._three_phases()
+        call("add_phase", name="Safety fails", after="Wall")
+        call("add_phase", name="After safety", after="Safety fails")
+        call("add_phase", name="Next stage", after="Anchor")
+        res = call("calculate", one_by_one=True)["result"]
+        self.assertEqual([d["phase"] for d in res["one_by_one"] if d["ended"] == "OK"], ["Initial phase", "Wall", "Dredge", "Anchor", "Next stage"])
+        self.assertEqual(res["failed"], ["Safety fails"])
+        self.assertEqual(res["not_calculated"], ["After safety"])
+
+    def test_a_big_result_is_read_in_one_request(self):
+        call("calculate")
+        easy.MODEL.big = [i / 1e6 for i in range(15000)]
+        try:
+            res = call("get_results", result_types=["Soil.Utot"])["result"]
+            self.assertEqual(res["figures"]["Soil.Utot"]["count"], 15000)
+            self.assertEqual(easy.MODEL.requests, 1)
+        finally:
+            easy.MODEL.big = None
+
+    def test_a_structure_plaxis_cut_in_parts_gives_all_its_parts(self):
+        call("calculate")
+        res = call("get_results", result_types=["Plate.M2D"], object="Plate_1")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["result"]["parts"], ["Plate_1_1", "Plate_1_2"])
+        self.assertEqual(res["result"]["figures"]["Plate.M2D"]["count"], 2)
+        self.assertIn("Plate_10", call("get_results", result_types=["Plate.M2D"], object="Wall")["error"])
+
+    def test_two_phases_of_the_same_name_keep_their_own_results(self):
+        self._three_phases()
+        call("add_phase", name="Wall")
+        first, second = easy.MODEL.Phases[1], easy.MODEL.Phases[4]
+        self.assertIs(worker._phase_in(easy.MODEL.Phases, first), first)
+        self.assertIs(worker._phase_in(easy.MODEL.Phases, second), second)
+
+    def test_replacing_a_material_changes_the_one_that_is_there(self):
+        call("create_soil_material", name="Clay", properties={"ERef": 1000})
+        res = call("create_soil_material", name="Clay", properties={"ERef": 2000}, replace_existing=True)["result"]
+        self.assertTrue(res["replaced"])
+        self.assertEqual(len(easy.MODEL.Materials), 1)
+        self.assertEqual(easy.MODEL.Materials[0].ERef.value, 2000)
 
     def test_results_file_says_plainly_when_no_phase_ended_ok(self):
         self._three_phases()

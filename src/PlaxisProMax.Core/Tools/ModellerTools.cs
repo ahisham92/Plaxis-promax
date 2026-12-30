@@ -60,7 +60,7 @@ internal sealed class OpenModellerTool() : ModellerTool("open_modeller",
 
 internal sealed class ModellerModelTool() : ModellerTool("modeller_model",
     "The model open in the Modeller as JSON (the .ppm format: product, contour, materials, boreholes with layers, structures, waterlevels, mesh, " +
-    "phases with their active objects and loads), or one part of it by path such as \"materials\" or \"phases/id=p2\".",
+    "phases with their active objects, loads and anchor prestress), or one part of it by path such as \"materials\" or \"phases/id=p2\".",
     """{"path":{"type":"string"}}""", [], false)
 {
     protected override ToolResult Run(ToolArgs a)

@@ -54,18 +54,18 @@ SOIL_FIELDS = {
     "gamma07": ["gamma07"],
     "lambda": ["lambdaModified", "lambda*"],
     "kappa": ["kappaModified", "kappa*"],
-    "kx": ["perm_primary_horizontal_axis", "kx"],
-    "ky": ["perm_vertical_axis", "ky"],
-    "kz": ["perm_vertical_axis", "kz"],
+    "kx": ["PermHorizontalPrimary", "perm_primary_horizontal_axis", "kx"],
+    "ky": ["PermVertical", "perm_vertical_axis", "ky"],
+    "kz": ["PermVertical", "perm_vertical_axis", "kz"],
     "Rinter": ["Rinter"],
     "K0": ["K0Primary", "K0X"],
     "Su": ["sURef", "Su"],
 }
 
-PLATE_FIELDS = {"EA": ["EA", "EA1"], "EI": ["EI"], "w": ["w"], "nu": ["nu", "StructNu"], "d": ["d"],
+PLATE_FIELDS = {"EA": ["EA1", "EA"], "EI": ["EI"], "w": ["w", "W"], "nu": ["StructNu", "nu"], "d": ["d"],
                 "E": ["E1", "E"], "t": ["d"], "gamma": ["Gamma", "gamma"]}
 ANCHOR_FIELDS = {"EA": ["EA"], "Lspacing": ["Lspacing"], "Fmax": ["FMaxTens", "Fmax"]}
-GEOGRID_FIELDS = {"EA": ["EA", "EA1"]}
+GEOGRID_FIELDS = {"EA": ["EA1", "EA"]}
 EMBEDDED_FIELDS = {"E": ["E"], "gamma": ["gamma", "Gamma"], "diameter": ["Diameter"], "Lspacing": ["Lspacing"],
                    "Tskin_start": ["TSkinStartMax", "Tskin_start_max"], "Tskin_end": ["TSkinEndMax", "Tskin_end_max"],
                    "Fmax": ["Fmax", "FMax"]}
@@ -90,6 +90,13 @@ def _one_line(ex):
     text = str(ex).strip().splitlines()
     text = [t for t in text if t.strip() and not t.startswith("Unsuccessful command")]
     return (text[-1] if text else type(ex).__name__)[:300]
+
+
+def _stop_if_gone(ex):
+    """Ends the build when Plaxis itself is gone, instead of listing every later step as failed."""
+    text = (type(ex).__name__ + " " + str(ex)).lower()
+    if any(w in text for w in ("connectionerror", "connection refused", "max retries", "connection aborted", "remotedisconnected", "forcibly closed")):
+        raise ex
 
 
 def _label(obj):
@@ -131,28 +138,96 @@ class Log:
         self.refused.append({"object": where, "value": field, "why": why})
 
     def fail(self, what, ex):
+        _stop_if_gone(ex)
         self.failed.append({"step": what, "why": _one_line(ex)})
 
     def answer(self):
         return {"made": self.made, "refused": self.refused, "failed": self.failed, "plaxis_names": self.ids}
 
 
+def all_values(answer):
+    """
+    Every value of a getresults answer. Looping over it asks Plaxis for 100 values at a time, which is a thousand
+    requests for one result of a big model; a slice comes in one request.
+    """
+    if isinstance(answer, (int, float)):
+        return [answer]
+    if isinstance(answer, str):
+        raise ValueError(answer or "no values")
+    if isinstance(answer, (list, tuple)):
+        return list(answer)
+    try:
+        count = len(answer)
+        out = []
+        while len(out) < count:
+            part = answer[len(out):min(len(out) + 20000, count)]
+            if not part:
+                break
+            out.extend(part)
+        if len(out) == count:
+            return out
+    except (TypeError, AttributeError):
+        pass
+    return list(answer)
+
+
+def _property_names(obj):
+    """The names Plaxis gives this object (properties and commands), or None when they can't be read."""
+    try:
+        names = obj.attr_cache
+    except Exception:
+        return None
+    return names if isinstance(names, dict) else None
+
+
+def choice(member, value):
+    """A choice given by its word ("Undrained A", "K0 procedure") as Plaxis's number for it, spaces and case aside."""
+    words = getattr(member, "enum_dict", None) if isinstance(value, str) else None
+    if not isinstance(words, dict):
+        return value
+
+    def bare(text):
+        return "".join(c for c in str(text).lower() if c.isalnum())
+    return next((number for word, number in words.items() if bare(word) == bare(value)), value)
+
+
 def set_first(obj, names, value, log, where, field):
-    """Sets the first of names that Plaxis takes; records a refusal when none does."""
+    """
+    Sets the first of names that Plaxis takes; records a refusal when none does. plxscripting lets Python assign ANY
+    name to a Plaxis object without a word, so a name Plaxis doesn't have is never assigned: it would look set, the
+    next name would never be tried, and the value would be lost.
+    """
     last = None
+    known = _property_names(obj)
     for name in names:
+        real = name
+        if known is not None:
+            real = name if name in known else next((k for k in known if k.lower() == name.lower()), None)
         try:
-            obj.setproperties(name, value)
-            return name
+            obj.setproperties(real or name, value)
+            return real or name
         except Exception as ex:
+            _stop_if_gone(ex)
             last = ex
+        if known is not None and real is None:
+            last = ValueError("Plaxis has no property {} here".format(" or ".join(names)))
+            continue
         try:
-            setattr(obj, name, value)
-            return name
+            setattr(obj, real, choice(known[real], value) if known is not None else value)
+            return real
         except Exception as ex:
+            _stop_if_gone(ex)
             last = ex
     log.refuse(where, field, _one_line(last) if last else "no name to try")
     return None
+
+
+def _assign(obj, name, value):
+    """obj.name = value, but an error when Plaxis has no such property (plxscripting would take it without a word)."""
+    known = _property_names(obj)
+    if known is not None and name not in known:
+        raise ValueError("Plaxis has no property {} here".format(name))
+    setattr(obj, name, value)
 
 
 def _num(v):
@@ -198,7 +273,7 @@ def build(s_i, g_i, model, new_project=True):
     except Exception as ex:
         log.fail("soil contour", ex)
 
-    mats = _materials(g_i, model, log)
+    mats = _materials(g_i, model, log, is_3d)
     objects = {}
     _boreholes(g_i, model, mats, log, is_3d, objects)
     _structures(g_i, model, mats, log, is_3d, objects)
@@ -217,7 +292,7 @@ def _soil_mode(g_i):
         pass
 
 
-def _materials(g_i, model, log):
+def _materials(g_i, model, log, is_3d=False):
     mats = {}
     for m in model.get("materials") or []:
         kind = m.get("kind", "soil")
@@ -226,6 +301,11 @@ def _materials(g_i, model, log):
             if kind == "soil":
                 mat = g_i.soilmat()
                 fields = SOIL_FIELDS
+                if is_3d:
+                    # The Modeller gives one horizontal permeability (kx) and the vertical one (kz; ky in older models).
+                    # Plaxis 3D has two horizontal ones: both take kx.
+                    fields = dict(SOIL_FIELDS, ky=["PermHorizontalSecondary", "perm_secondary_horizontal_axis", "ky"])
+                    m = dict(m, ky=m.get("kx"), kz=m.get("kz") if _num(m.get("kz")) else m.get("ky"))
             elif kind == "plate":
                 mat = g_i.platemat()
                 fields = PLATE_FIELDS
@@ -310,13 +390,17 @@ def _boreholes(g_i, model, mats, log, is_3d, objects):
             log.refuse(name, "layers", "{} layers given, the model has {}; boreholes must have the same layers (a layer can be 0 thick)".format(len(layers), layer_count))
         if index == 0:
             soil_layers = _list(lambda: g_i.SoilLayers)
+            for i, layer in enumerate(soil_layers):
+                # The Modeller calls the layers layer0, layer1... in its phases: a stage can switch a whole layer off.
+                soil = getattr(layer, "Soil", None)
+                objects["layer{}".format(i)] = getattr(soil, "value", soil)
             for i, layer in enumerate(layers[: len(soil_layers)]):
                 mat = mats.get(layer.get("material"))
                 if mat is None:
                     log.refuse(name, "layer {}".format(i + 1), "no material " + str(layer.get("material")))
                     continue
                 try:
-                    soil_layers[i].Soil.Material = mat
+                    _assign(soil_layers[i].Soil, "Material", mat)
                 except Exception as ex:
                     log.fail("layer {} material".format(i + 1), ex)
         log.ok("borehole " + name, bh, hole.get("id"))
@@ -356,7 +440,7 @@ def _structures(g_i, model, mats, log, is_3d, objects):
             if kind == "polygon":
                 target = getattr(obj, "Soil", obj)
             try:
-                target.Material = mat
+                _assign(target, "Material", mat)
             except Exception as ex:
                 log.refuse(name, "material", _one_line(ex))
         _loads_values(obj, s, log, name, is_3d, None)
@@ -367,7 +451,11 @@ def _structures(g_i, model, mats, log, is_3d, objects):
             if _num(s.get("length")):
                 set_first(obj, ["EquivalentLength"], float(s["length"]), log, name, "length")
         if s.get("interfaces") and kind in ("plate", "geogrid", "line"):
-            line = getattr(obj, "_ppm_line", None) or getattr(obj, "Parent", None)
+            line = getattr(obj, "_ppm_line", None)
+            if line is None:
+                # Parent is a property; the command takes the line or surface itself, which is its value.
+                parent = getattr(obj, "Parent", None)
+                line = getattr(parent, "value", parent)
             for side in ("posinterface", "neginterface"):
                 try:
                     getattr(g_i, side)(line if line is not None else obj)
@@ -509,8 +597,43 @@ def _staged(g_i, design, label):
     return out
 
 
+def _set_in_phase(g_i, design, ident, prop, phase, value):
+    """
+    A value that Plaxis keeps per phase, on the object or, where other objects cut it, on each of its parts. False when
+    any of them did not take it.
+    """
+    try:
+        getattr(design, prop)[phase] = value
+        return True
+    except Exception as ex:
+        _stop_if_gone(ex)
+    parts = _staged(g_i, design, ident)
+    try:
+        for part in parts:
+            getattr(part, prop)[phase] = value
+    except Exception as ex:
+        _stop_if_gone(ex)
+        return False
+    return bool(parts)
+
+
+def _parents_first(phases):
+    """The phases with each one after the phase it starts from, whatever order they are listed in."""
+    out, left = [], list(phases)
+    listed = {p.get("id") for p in phases}
+    while left:
+        placed = {p.get("id") for p in out}
+        ready = [p for p in left if p.get("parent") in placed or p.get("parent") not in listed]
+        if not ready:
+            return out + left  # a loop: the model check says so
+        nxt = ready[0]
+        out.append(nxt)
+        left.remove(nxt)
+    return out
+
+
 def _phases(g_i, model, log, is_3d, objects):
-    phases = model.get("phases") or []
+    phases = _parents_first(model.get("phases") or [])
     if not phases:
         return
     try:
@@ -526,8 +649,10 @@ def _phases(g_i, model, log, is_3d, objects):
             if index == 0:
                 phase = getattr(g_i, "InitialPhase", None) or _list(lambda: g_i.Phases)[0]
             else:
-                parent = made.get(ph.get("parent")) or made.get(phases[index - 1].get("id"))
-                phase = g_i.phase(parent)
+                wanted = ph.get("parent") or phases[index - 1].get("id")
+                if wanted not in made:
+                    raise ValueError("the phase it starts from was not made")
+                phase = g_i.phase(made[wanted])
         except Exception as ex:
             log.fail("phase " + name, ex)
             continue
@@ -543,10 +668,12 @@ def _phases(g_i, model, log, is_3d, objects):
             if deform is not None:
                 set_first(deform, ["ResetDisplacementsToZero"], True, log, name, "reset displacements")
         for ident, active in (ph.get("active") or {}).items():
+            what = "activate" if active else "deactivate"
             obj = objects.get(ident)
             if obj is None:
+                # Said, never skipped: a stage that stays as it was calculates something else than what was drawn.
+                log.refuse(name, "{} {}".format(what, ident), "it was not made in Plaxis")
                 continue
-            what = "activate" if active else "deactivate"
             target = getattr(obj, "Soil", None) or obj
             try:
                 getattr(g_i, what)(target, phase)
@@ -572,16 +699,17 @@ def _phases(g_i, model, log, is_3d, objects):
                 prop = fields.get(field)
                 if prop is None or not _num(value):
                     continue
-                done = False
-                for target in [obj] + _staged(g_i, obj, ident):
-                    try:
-                        getattr(target, prop)[phase] = float(value)
-                        done = True
-                        break
-                    except Exception:
-                        continue
-                if not done:
+                if not _set_in_phase(g_i, obj, ident, prop, phase, float(value)):
                     log.refuse(name, "{} {}".format(ident, field), "Plaxis did not take the value for this phase")
+        for ident, force in (ph.get("prestress") or {}).items():
+            obj = objects.get(ident)
+            if not _num(force):
+                continue
+            if obj is None:
+                log.refuse(name, "{} prestress".format(ident), "it was not made in Plaxis")
+            elif not (_set_in_phase(g_i, obj, ident, "AdjustPrestress", phase, True)
+                      and _set_in_phase(g_i, obj, ident, "PrestressForce", phase, float(force))):
+                log.refuse(name, "{} prestress".format(ident), "Plaxis did not take the prestress force for this phase")
         wl = objects.get(ph.get("water")) if ph.get("water") else None
         if wl is not None:
             try:
@@ -659,8 +787,9 @@ def _round(values, digits=6):
 
 def _get(g_o, args, missing, label):
     try:
-        return list(g_o.getresults(*args))
+        return all_values(g_o.getresults(*args))
     except Exception as ex:
+        _stop_if_gone(ex)
         missing.append("{}: {}".format(label, _one_line(ex)))
         return None
 
@@ -687,7 +816,11 @@ def export(g_i, g_o, model, path, phases_info=None, plaxis_version="", most_node
     phases_out = []
     missing = []
     out_phases = _list(lambda: g_o.Phases)
-    info = {p.get("name"): p for p in (phases_info or [])}
+    # By Plaxis's own name first: two phases may share the name the user gave.
+    info = {}
+    for p in phases_info or []:
+        info.setdefault(p.get("name"), p)
+    info.update({p["plaxis"]: p for p in (phases_info or []) if p.get("plaxis")})
     for phase in out_phases:
         name = _label(phase)
         ident = name
@@ -696,7 +829,7 @@ def export(g_i, g_o, model, path, phases_info=None, plaxis_version="", most_node
         except Exception:
             pass
         entry = {"name": ident, "plaxis": name}
-        entry.update({k: v for k, v in (info.get(ident) or {}).items() if k != "name"})
+        entry.update({k: v for k, v in (info.get(name) or info.get(ident) or {}).items() if k not in ("name", "plaxis")})
         if keep_phases is not None and ident not in keep_phases and ids.get(ident) not in keep_phases:
             entry["skipped"] = "left out of the results file, as chosen before the run"
             phases_out.append(entry)

@@ -103,6 +103,12 @@ const PP = (() => {
     return s;
   }
 
+  /** Whether a side panel starts open: as the user left it, else open unless the window is small and it would crowd the drawing. */
+  function panelOpen(key) {
+    let kept = null; try { kept = localStorage.getItem(key); } catch (e) { }
+    return kept ? kept !== "off" : window.innerWidth > 1250;
+  }
+
   // ---- Theme ----------------------------------------------------------------------------------------------------
   function theme(mode) {
     if (mode) { try { localStorage.setItem("ppm-theme", mode); } catch (e) { } }
@@ -851,6 +857,6 @@ const PP = (() => {
     return { render, show: (k) => { tab = k; render(); } };
   }
 
-  return { $, $$, el, icon, theme, css, isDark, menubar, dialog, toast, fmt, fmtFixed, clamp, niceStep, ramp, rgb, bandColours, levels, shade, mix, hex,
+  return { $, $$, el, icon, panelOpen, theme, css, isDark, menubar, dialog, toast, fmt, fmtFixed, clamp, niceStep, ramp, rgb, bandColours, levels, shade, mix, hex,
     inside, segDist, area, delaunay, displayMesh, triIndex, bandPolygon, View2D, Orbit3D, faceNormal, norm, cross, chart, floating, download, gunzipJson, readPack, pickFile, csv, promax, promaxPane, commandLine, md };
 })();
