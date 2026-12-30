@@ -893,7 +893,7 @@ function structProps(p, s) {
   p.append(el("div.sec", s.type === "polygon" ? "Soil polygon" : "Object"), prop("Name", "", text(s.name, (v) => s.name = v)));
   const kind = MAT_FOR[s.type];
   if (kind) p.append(prop("Material", "", select(s.material, [[null, s.type === "polygon" ? "From the boreholes" : "None"], ...model.materials.filter((m) => m.kind === kind).map((m) => [m.id, m.name])], (v) => s.material = v)));
-  if (ui.mode === "stages") { phaseObjectProps(p, s); prestressProps(p, s); p.append(el("div.sec", "In every phase")); }
+  if (ui.mode === "stages") { phaseObjectProps(p, s); prestressProps(p, s); p.append(el("div.sec", "Shape")); }
   if (s.type === "plate" && !is3D()) p.append(prop("Interfaces both sides", "", check(s.interfaces, (v) => s.interfaces = v)));
   if (s.type === "interface") p.append(prop("Side", "", select(s.side || "positive", [["positive", "Positive"], ["negative", "Negative"]], (v) => s.side = v)));
   if (s.type === "lineload") p.append(el("div.sec", "Load"), prop("qx", "kN/m/m", num(s.qx, (v) => s.qx = v)), prop(is3D() ? "qz" : "qy", "kN/m/m", num(is3D() ? s.qz : s.qy, (v) => is3D() ? s.qz = v : s.qy = v)));
@@ -901,7 +901,7 @@ function structProps(p, s) {
   if (s.type === "surfaceload") p.append(el("div.sec", "Load"), prop("σz", "kN/m²", num(s.qz, (v) => s.qz = v)));
   if (s.type === "fixedanchor") p.append(prop("Angle", "°", num(s.angle, (v) => s.angle = v)), prop("Equivalent length", "m", num(s.length, (v) => s.length = v)));
   if (is3D() && (s.type === "plate" || s.type === "polygon")) p.append(prop(s.type === "plate" ? "Depth below top" : "Depth", "m", num(s.depth, (v) => s.depth = v)));
-  p.append(el("div.sec", "Points"));
+  if (ui.mode !== "stages") p.append(el("div.sec", "Points"));
   s.points.forEach((pt, i) => {
     const row = el("div.row", el("label", "Point " + (i + 1)), el("div", { style: { display: "grid", gridTemplateColumns: `repeat(${pt.length},1fr)`, gap: "4px" } },
       ...pt.map((v, k) => el("input", { type: "number", step: "any", value: v, title: "xyz"[k], onchange: (e) => change(() => { s.points[i][k] = +e.target.value; }) }))));
