@@ -247,6 +247,9 @@ public static class ModelChecks
         }
         if (phases.Count > 0 && Str(phases[0], "design") is { Length: > 0 }) Error("The initial phase can't have a design approach: the ground starts with its real strength.", Str(phases[0], "id"));
         if (mats.Any(x => Str(x, "model") == "Soft soil creep" && used.Contains(Str(x, "id") ?? ""))) Info("Soft soil creep needs PLAXIS 2D Advanced or 3D Advanced, as Bentley lists it.");
+        if (!phases.Any(p => Str(p, "calc") == "Dynamic"))
+            foreach (var s in structs.Where(s => Str(s, "multiplier") is not null && Str(s, "type") is "lineload" or "pointload" or "surfaceload").Where(s => Str(s, "multiplier") is not null))
+                Warn($"'{Str(s, "name")}' has a time curve, so it acts only in dynamic phases, and there is none.", Str(s, "id"));
         if (phases.Any(p => Str(p, "calc") == "Dynamic")) Info("Dynamic phases need PLAXIS Ultimate, as Bentley lists it.");
         if (phases.Any(p => Str(p, "calc") == "Consolidation" || Str(p, "calc") == "Fully coupled")) Info("Consolidation and coupled flow need PLAXIS Advanced, as Bentley lists it.");
         var anchors = structs.Where(s => Str(s, "type") is "anchor" or "fixedanchor").Select(s => Str(s, "id") ?? "").ToHashSet(StringComparer.Ordinal);

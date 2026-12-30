@@ -287,6 +287,7 @@ class OptionTests(unittest.TestCase):
         self.assertEqual(g.DynLineLoads[0].qy_start.by_phase["Phase_1"], -8)
         self.assertEqual(g.DynLineLoads[0].Multipliery.by_phase["Phase_1"].Frequency.value, 10)
         self.assertIn(("activate", "DynLineLoad_1", "Phase_1"), g.calls)
+        self.assertNotIn(("activate", "LineLoad_1", "Phase_1"), g.calls)  # not on top as a steady load too
 
     def test_design_approach_factors_strength_and_loads_and_ends(self):
         m = base()

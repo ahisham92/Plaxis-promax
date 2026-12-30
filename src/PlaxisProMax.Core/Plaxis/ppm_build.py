@@ -1017,7 +1017,8 @@ def _dynamic(g_i, ph, phase, name, structs, objects, curves, log):
             log.refuse(name, "{}: time curve".format(ident), "the curve or the object was not made")
             continue
         load = s.get("type") in ("lineload", "pointload", "surfaceload")
-        targets = _dynamic_parts(g_i, obj) if load else [obj]
+        twins = _dynamic_parts(g_i, obj)
+        targets = twins if load else twins or [obj]
         if load and not targets:
             log.refuse(name, "{}: time curve".format(ident), "Plaxis gave no dynamic load for it (dynamics needs PLAXIS Ultimate)")
             continue
@@ -1031,6 +1032,8 @@ def _dynamic(g_i, ph, phase, name, structs, objects, curves, log):
                     prop = {"lineload": "q{}_start", "pointload": "F{}", "surfaceload": "sig{}"}[s["type"]].format(axis)
                     _set_in_phase(g_i, t, ident, prop, phase, float(v))
                     _switch(g_i, "activate", t, ident, phase, name, log)
+                elif t is not obj:
+                    _switch(g_i, "activate", t, ident, phase, name, log)
                 if not _set_in_phase(g_i, t, ident, "Multiplier" + axis, phase, curve):
                     log.refuse(name, "{}: time curve in {}".format(ident, axis), "Plaxis did not take it")
 
@@ -1038,7 +1041,7 @@ def _dynamic(g_i, ph, phase, name, structs, objects, curves, log):
 def _dynamic_parts(g_i, obj):
     """The dynamic twins of a load: LineLoad_1 has DynLineLoad_1."""
     wanted, out = "Dyn" + _label(obj), []
-    for coll in ("DynLineLoads", "DynPointLoads", "DynSurfaceLoads"):
+    for coll in ("DynLineLoads", "DynPointLoads", "DynSurfaceLoads", "DynLineDisplacements", "DynSurfaceDisplacements"):
         out += [o for o in _list(lambda c=coll: getattr(g_i, c)) if _label(o) == wanted or _label(o).startswith(wanted + "_")]
     return out
 
@@ -1095,6 +1098,8 @@ def _phases(g_i, model, log, is_3d, objects, mats=None):
                 # Said, never skipped: a stage that stays as it was calculates something else than what was drawn.
                 log.refuse(name, "{} {}".format(what, ident), "it was not made in Plaxis")
                 continue
+            if active and (structs.get(ident) or {}).get("multiplier") and structs[ident].get("type") in ("lineload", "pointload", "surfaceload"):
+                continue  # a load with a time curve acts only through its dynamic twin, in dynamic phases
             _switch(g_i, what, obj, ident, phase, name, log)
         for ident, mid in (ph.get("materials") or {}).items():
             obj, mat = objects.get(ident), (mats or {}).get(mid)

@@ -111,6 +111,20 @@ internal static class OptionsTests
         check("what-if: one value is nothing to compare", Refusal(() => WhatIf.Plan(m, [new("water", null, null, [1])], "")).Length > 0, "");
         check("what-if: too many runs are refused", Refusal(() => WhatIf.Plan(m, [new("water", null, null, Enumerable.Range(0, 61).Select(i => i * 0.01).ToList())], "")).Contains("60"), "");
         check("what-if: a case with an error is refused before any licence is used", Refusal(() => WhatIf.Plan(m, [new("material", soil["id"]!.ToString(), soil["model"]!.ToString() == "Mohr-Coulomb" ? "E" : "phi", [30, 70]), new("length", wall["id"]!.ToString(), null, [10, -1])], "")).Length > 0, "");
+        // A whole set with a stand-in for Plaxis: the second case fails, the third still runs, and the table has all three.
+        var session = new StudioSession(() => null, "worker.py") { CaseRunner = (model, file) =>
+        {
+            if (file.EndsWith("Case 02.ppm")) return PlaxisRun.Ended(null, "No licence was free.");
+            using (var gz = new System.IO.Compression.GZipStream(File.Create(ModelFile.ResultsPath(file)), System.IO.Compression.CompressionMode.Compress)) gz.Write(Encoding.UTF8.GetBytes(Results().ToJsonString()));
+            return PlaxisRun.Ended(ModelFile.ResultsPath(file));
+        } };
+        session.New("2D"); session.Put((JsonObject)m.DeepClone());
+        var w = session.StartWhatIf([new("water", null, null, [-1, 0, 1])], new PlaxisRun.Options(null));
+        w.Done.Wait(20000);
+        var status = w.Status();
+        check("what-if: a failed case doesn't stop the rest, and says why", w.State == "done" && string.Join(",", w.Cases.Select(c => c.State)) == "done,failed,done" && w.Cases[1].Note.Contains("licence"), status.ToJsonString());
+        check("what-if: the table is written with every case", w.Table is { } table && File.Exists(table), w.Table ?? "");
+        check("what-if: each case keeps its own model file", w.Cases.All(c => File.Exists(c.Path)) && ModelFile.Load(w.Cases[0].Path)["boreholes"]!.ToJsonString() != ModelFile.Load(w.Cases[2].Path)["boreholes"]!.ToJsonString(), "");
         var f = WhatIf.Figures(ResultsSummary.Of(Results()));
         check("what-if: figures leave out safety displacements and phases that failed", ModelChecks.Num(f, "Displacement [mm]") == 30 && ModelChecks.Num(f, "Safety factor") == 1.45 && ModelChecks.Num(f, "Plate M [kNm/m]") == -120, f.ToJsonString());
     }
