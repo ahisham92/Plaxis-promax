@@ -112,8 +112,12 @@ The format is in `ppm_build.py` (`write_pack`, `read_pack`); files in the first 
 | Tunnels, drains, wells, hinges, prescribed displacements, soils, phase settings, dynamics | toolbar and forms | `modeller_edit` | `ModelChecks.cs`, `ppm_build.py` |
 
 - A `.ppm` that uses any of the new keys is saved as version 2, which older programs refuse to open; any other stays version 1.
-- Tunnels, drains and hinges are 2D only. A phase with creep, consolidation or coupled flow needs the Advanced
-  licence and a dynamic phase needs Ultimate (Bentley's own lists); the check says so before a run.
+- Tunnels, drains and hinges are 2D only.
+- **Plaxis licence** (`LicenceNeeds.cs`): creep, consolidation and design approaches need Advanced; fully coupled flow and
+  dynamics need Ultimate (Bentley's PLAXIS 2D General Information Manual and product sheets). Wells and drains are counted
+  as Advanced because they work through groundwater flow; Bentley's lists don't name them. The licence is set in
+  Settings, in the Calculate and What-if windows, or by telling the chat. The windows warn and still let you run; the chat
+  stops and asks first. Remote scripting itself is listed under Geotechnical SELECT, whatever the licence level.
 - What-if runs take one licence and run one case after another. A case that fails doesn't stop the rest.
 - **Undo all** uses Plaxis's own undo. The commands sent since the request started say how many steps, and the names
   in the project say whether that was right; where they don't match it looks up to twenty steps further, goes back when that

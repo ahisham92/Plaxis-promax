@@ -51,6 +51,24 @@ internal static class OptionsTests
             }
             check("ready: " + kind.Id + " at the ends of its ranges gives no broken model", broken.Count == 0, string.Join(" | ", broken.Take(6)));
         }
+        // Every form runs on the Standard licence as it comes; the embankment's day by day says that it needs Advanced.
+        var beyond = ReadyModels.Kinds.Where(k => LicenceNeeds.Of(ReadyModels.Make(k.Id, null)).Count > 0).Select(k => k.Id).ToList();
+        check("licence: every ready-made model runs on Standard as it comes", beyond.Count == 0, string.Join(", ", beyond));
+        var bank = ReadyModels.Make("embankment", null);
+        var ends = bank["phases"]!.AsArray().OfType<JsonObject>().ToList();
+        check("ready: the embankment's long term starts from the first phase and ignores undrained behaviour", ends[^2]["parent"]!.ToString() == "p0" && ends[^2]["settings"]!["ignore_undrained"]!.GetValue<bool>()
+            && ends[^2]["active"]!.AsObject().Count == 2 && ends[^1]["parent"]!.ToString() == ends[^2]["id"]!.ToString() && ends[^1]["settings"]!["ignore_undrained"]!.GetValue<bool>(), bank["phases"]!.ToJsonString());
+        var days = ReadyModels.Make("embankment", new JsonObject { ["settlement"] = ReadyModels.Kinds.First(k => k.Id == "embankment").Fields.First(f => f.Key == "settlement").Choices![1] });
+        var warned = ModelChecks.Check(days, "Standard").Where(f => f.Level == "warning").ToList();
+        check("licence: consolidation on Standard is one warning that names the licence and the phase", warned.Count == 1 && warned[0].Text.Contains("Advanced") && warned[0].Text.Contains("yours is Standard") && warned[0].Text.Contains("'Lift 1'"), string.Join("; ", warned.Select(w => w.Text)));
+        check("licence: nothing is said when the licence has it", ModelChecks.Check(days, "Advanced").All(f => f.Level != "warning") && LicenceNeeds.Missing(days, "ultimate").Count == 0, "");
+        check("licence: not known counts as Standard, without claiming it", LicenceNeeds.Missing(days, null).Count == 1 && !LicenceNeeds.Say(LicenceNeeds.Of(days)[0], "").Contains("yours is Standard"), "");
+        check("licence: the chat stops until the user says to run it anyway", LicenceNeeds.Stop(days, "Standard", false)?.StartsWith("Not started") == true && LicenceNeeds.Stop(days, "Standard", true) is null && LicenceNeeds.Stop(bank, "Standard", false) is null, "");
+        days["phases"]![1]!["calc"] = "Dynamic"; days["phases"]![2]!["calc"] = "Fully coupled"; days["phases"]![3]!["design"] = "da1";
+        days["materials"]![0]!["model"] = "Soft soil creep"; days["structures"]!.AsArray().Add(new JsonObject { ["id"] = "w1", ["type"] = "well", ["name"] = "Well" });
+        var levels = LicenceNeeds.Of(days).Select(n => n.Level + ":" + n.What.Split(' ')[0]).ToList();
+        check("licence: each need has Bentley's level", levels.SequenceEqual(["Ultimate:earthquake", "Ultimate:fully", "Advanced:consolidation", "Advanced:design", "Advanced:soft", "Advanced:wells"]), string.Join(", ", levels));
+        check("licence: Advanced still lacks what is Ultimate", LicenceNeeds.Missing(days, "Advanced").Count == 2, "");
         check("ready: an unknown value is refused, not ignored", Refusal(() => ReadyModels.Make("excavation", new JsonObject { ["nonsense"] = 1 })).Length > 0, "");
         check("ready: a value out of range is refused", Refusal(() => ReadyModels.Make("excavation", new JsonObject { [ReadyModels.Kinds[0].Fields.First(f => double.IsFinite(f.Max)).Key] = 1e12 })).Length > 0, "");
     }

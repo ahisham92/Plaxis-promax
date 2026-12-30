@@ -17,6 +17,8 @@ public static class ReadyModels
 
     private const double Free = double.PositiveInfinity;
 
+    private const string TwoLimits = "Short and long term (any licence)", DayByDay = "Day by day (Advanced licence)";
+
     private static Field[] Soil(double thickness, string upper, double e1, double c1, double phi1, string lower, double e2, double c2, double phi2, double bottom) =>
     [
         new("upperName", "Upper soil", "", upper, "Soil"),
@@ -46,12 +48,13 @@ public static class ReadyModels
                 .. Soil(8, "Medium dense sand", 30000, 1, 32, "Stiff clay", 45000, 15, 25, 35),
             ]),
         new("embankment", "Embankment on soft ground", "2D",
-            "Half of a symmetric embankment built in lifts on soft ground, with waiting time after each lift, the rest of the settlement, and a safety phase.",
+            "Half of a symmetric embankment built in lifts on soft ground, with its settlement and safety factor just after construction and in the long term. Or day by day, with waiting time after each lift, if the Plaxis licence has consolidation.",
             [
                 new("height", "Height", "m", 4.0, "Embankment", 0.2, Free), new("crest", "Full width of the crest", "m", 16.0, "Embankment", 1, Free),
                 new("slope", "Side slope, 1 vertical to", "horizontal", 2.0, "Embankment", 0.2, 20), new("lifts", "Lifts", "", 2, "Embankment", 1, 10),
-                new("liftTime", "Time to place each lift", "day", 5.0, "Embankment", 0.01, Free), new("waitTime", "Waiting time after each lift", "day", 30.0, "Embankment", 0, Free),
-                new("finalTime", "Time after the last lift", "day", 365.0, "Embankment", 0, Free),
+                new("settlement", "Settlement of the soft soil", "", TwoLimits, "Embankment", Choices: [TwoLimits, DayByDay]),
+                new("liftTime", "Day by day: time to place each lift", "day", 5.0, "Embankment", 0.01, Free), new("waitTime", "Day by day: waiting time after each lift", "day", 30.0, "Embankment", 0, Free),
+                new("finalTime", "Day by day: time after the last lift", "day", 365.0, "Embankment", 0, Free),
                 new("fillGamma", "Fill unit weight", "kN/m³", 19.0, "Embankment", 5, 30), new("fillE", "Fill stiffness E'", "kN/m²", 20000.0, "Embankment", 1, Free),
                 new("fillC", "Fill cohesion c'", "kN/m²", 1.0, "Embankment", 0, Free), new("fillPhi", "Fill friction angle φ'", "°", 32.0, "Embankment", 0, 60),
                 new("head", "Depth of the water table", "m", 1.0, "Embankment", 0, Free), new("k", "Upper soil permeability", "m/day", 0.001, "Embankment", 1e-9, Free),
@@ -202,6 +205,17 @@ public static class ReadyModels
             b.Add("lift" + i, "polygon", "Lift " + i, [[0, z], [R(toe - s * z), z], [R(toe - s * top), top], [0, top]], "m_fill");
             b.OffAtStart("lift" + i);
             z = top;
+        }
+        if (v.Text("settlement") == TwoLimits)
+        {
+            // No consolidation: the two ends of it. First the fill goes up with no time for the water to leave the soft soil;
+            // then, from the start again, the same fill with the water free to leave.
+            for (var i = 1; i <= lifts; i++) b.Phase("Lift " + i, on: ["lift" + i]);
+            b.Phase("Factor of safety, end of construction", "Safety");
+            void LongTerm() => ((JsonObject)((JsonArray)b.Model["phases"]!)[^1]!)["settings"] = new JsonObject { ["ignore_undrained"] = true };
+            b.Phase("Whole embankment, long term", on: Enumerable.Range(1, lifts).Select(i => "lift" + i), from: "p0"); LongTerm();
+            b.Phase("Factor of safety, long term", "Safety"); LongTerm();
+            return b.Model;
         }
         for (var i = 1; i <= lifts; i++)
         {

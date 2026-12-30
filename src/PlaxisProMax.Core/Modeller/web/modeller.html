@@ -1310,6 +1310,20 @@ async function checkModel() {
   } catch (e) { toast(e.message); }
 }
 
+/* What the model uses beyond the user's Plaxis licence, with the licence to pick (it is remembered). */
+function licenceBox() {
+  const box = el("div", { style: { margin: "10px 0" } });
+  const fill = (j) => {
+    box.innerHTML = "";
+    box.append(el("div.form-grid", el("label", "Your Plaxis licence"), el("select.field.licence", { title: "Bentley's licence levels. Plaxis ProMax works through Plaxis's remote scripting, which Bentley lists under Geotechnical SELECT.", onchange: async (e) => { try { fill(await post("licence", { licence: e.target.value })); } catch (x) { toast(x.message); } } },
+      ...["", ...j.levels].map((l) => { const o = el("option", { value: l }, l || "Not sure"); if (l === j.licence) o.selected = true; return o; }))));
+    if (j.missing.length) box.append(el("div.licence-warn", { style: { marginTop: "10px", padding: "10px 12px", border: "1px solid var(--warn)", borderLeftWidth: "4px" } },
+      el("b", { style: { color: "var(--warn)" } }, j.licence ? "Your licence may not run this model" : "This model needs more than the Standard licence"),
+      ...j.missing.map((t) => el("div", { style: { marginTop: "6px" } }, t))));
+  };
+  if (API) flush().then(() => api("licence")).then(fill).catch((e) => box.append(muted(e.message)));
+  return box;
+}
 function calculateDialog() {
   const body = el("div");
   const opts = { stored_steps: 1, keep_open: false, one_by_one: true };
@@ -1320,6 +1334,7 @@ function calculateDialog() {
     let info = null; try { info = API ? await api("plaxis") : null; } catch (e) { info = { error: e.message }; }
     body.append(el("div.note", icon("licence"), el("div", el("b", "This is the only step that uses a Plaxis licence. "),
       "Plaxis ProMax opens PLAXIS " + model.product + " Input, builds this model in a new project, meshes it, calculates every phase, copies the results into a results file and closes Plaxis again, so the licence is free for others. The Viewer then opens the results with no Plaxis.")));
+    body.append(licenceBox());
     const found = info && info.installs ? info.installs.filter((i) => i.product === model.product) : [];
     const sel = el("select.field#plx");
     for (const i of found) sel.append(el("option", { value: i.path }, i.name));
@@ -1563,7 +1578,7 @@ async function whatIfDialog() {
   redraw();
   const plx = el("select.field"); try { for (const i of (await api("plaxis")).installs.filter((q) => q.product === model.product)) plx.append(el("option", { value: i.path }, i.name)); } catch (e) { }
   if (!plx.children.length) plx.append(el("option", { value: "" }, "No PLAXIS " + model.product + " found on this PC"));
-  body.append(el("div.note", icon("whatif"), el("div", "The model is calculated once for every value, and the results are put side by side in one table: displacements, wall forces, anchor forces and safety factors.")), form, el("div.form-grid", { style: { marginTop: "10px" } }, el("label", "Plaxis"), plx), out);
+  body.append(el("div.note", icon("whatif"), el("div", "The model is calculated once for every value, and the results are put side by side in one table: displacements, wall forces, anchor forces and safety factors.")), licenceBox(), form, el("div.form-grid", { style: { marginTop: "10px" } }, el("label", "Plaxis"), plx), out);
   PP.dialog({ title: "What-if runs", size: "md", body, buttons: [{ label: "Cancel" }, { label: "Run them all", primary: true, run: async () => { try { await flush(); await post("whatif", { vary: vary(), plaxis: plx.value }); whatIfWindow(); } catch (e) { toast(e.message, 7000); return false; } } }] });
 }
 function whatIfWindow() {

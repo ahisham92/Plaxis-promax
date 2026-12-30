@@ -212,20 +212,22 @@ internal sealed class WhatIfTool() : ModellerTool("what_if_runs",
     "the cases; tell the user how many there are before start. Then status now and then, or stop. vary: one or two of {what: material (object = material id, " +
     "field such as E50) | length (object = wall or pile id, its new length) | water (metres up or down for every water table) | load (object, times this " +
     "factor) | prestress (object = anchor id), values: [...]} or from, to, steps.",
-    """{"action":{"type":"string","enum":["plan","start","status","stop"]},"vary":{"type":"array","items":{"type":"object"}},"plaxis":{"type":"string"}}""", [], true)
+    """{"action":{"type":"string","enum":["plan","start","status","stop"]},"vary":{"type":"array","items":{"type":"object"}},"plaxis":{"type":"string"},"run_anyway":{"type":"boolean","description":"Only when the user said to run them although their licence may not have everything the model uses"},"my_licence":{"type":"string","enum":["Standard","Advanced","Ultimate"],"description":"The user's Plaxis licence, when they tell you; it is remembered"}}""", [], true)
 {
     protected override ToolResult Run(ToolArgs a)
     {
         var s = Session;
         JsonObject None() => new() { ["state"] = "none" };
+        if (a.OptString("my_licence") is { Length: > 0 } mine) LicenceNeeds.Remember(mine);
         switch (a.OptString("action") ?? "plan")
         {
             case "status": return new ToolResult((s.WhatIfRuns?.Status() ?? None()).ToJsonString());
             case "stop": s.WhatIfRuns?.Stop(); return new ToolResult((s.WhatIfRuns?.Status() ?? None()).ToJsonString());
+            case "start" when s.Get().Model is { } m && LicenceNeeds.Stop(m, LicenceNeeds.Mine, a.OptBool("run_anyway")) is { } stop: return ToolResult.Error(stop);
             case "start": return new ToolResult(s.StartWhatIf(WhatIf.Read(Node(a, "vary") as JsonArray), new PlaxisRun.Options(a.OptString("plaxis"))).Status().ToJsonString());
             default:
                 var (cases, _, _) = WhatIf.Plan(s.Get().Model ?? throw new InvalidOperationException("No model is open in the Modeller."), WhatIf.Read(Node(a, "vary") as JsonArray), "");
-                return new ToolResult(new JsonObject { ["count"] = cases.Count, ["cases"] = new JsonArray(cases.Select(c => (JsonNode)JsonValue.Create(c.Name)!).ToArray()) }.ToJsonString());
+                return new ToolResult(new JsonObject { ["count"] = cases.Count, ["cases"] = new JsonArray(cases.Select(c => (JsonNode)JsonValue.Create(c.Name)!).ToArray()), ["beyond_the_licence"] = LicenceNeeds.Describe(s.Get().Model, LicenceNeeds.Mine)["missing"]!.DeepClone() }.ToJsonString());
         }
     }
 }
@@ -249,13 +251,15 @@ internal sealed class CalculateInPlaxisTool() : ModellerTool("calculate_in_plaxi
     "Calculate in Plaxis: the one step that uses Plaxis and its licence. Saves the Modeller's model, starts PLAXIS Input, builds the model in a new " +
     "project, meshes and calculates every phase, copies the results into a results file (.ppr beside the model) and closes Plaxis, so the licence is " +
     "given back. action start (default) begins it; status tells how it is going; stop ends it and closes Plaxis. It takes minutes to hours: start it, " +
-    "then ask for status now and then.",
-    """{"action":{"type":"string","enum":["start","status","stop"]},"stored_steps":{"type":"integer"},"one_by_one":{"type":"boolean"},"keep_open":{"type":"boolean"},"plaxis":{"type":"string","description":"Plaxis Input program to use (default: the newest found)"},"keep_phases":{"type":"array","items":{"type":"string"},"description":"Phases (names or ids) to keep in the results file; default all"},"keep_results":{"type":"array","items":{"type":"string","enum":["displacements","stresses","pore_pressures","plastic_points","structures"]},"description":"Kinds of results to keep; default all. Leaving some out keeps a big model's results file small"}}""",
+    "then ask for status now and then. A model that needs more than the user's Plaxis licence (my_licence, remembered) is not started: tell them what and why, " +
+    "and start with run_anyway only when they say so.",
+    """{"action":{"type":"string","enum":["start","status","stop"]},"stored_steps":{"type":"integer"},"one_by_one":{"type":"boolean"},"keep_open":{"type":"boolean"},"run_anyway":{"type":"boolean","description":"Only when the user said to run it although their licence may not have everything it uses"},"my_licence":{"type":"string","enum":["Standard","Advanced","Ultimate"],"description":"The user's Plaxis licence, when they tell you; it is remembered"},"plaxis":{"type":"string","description":"Plaxis Input program to use (default: the newest found)"},"keep_phases":{"type":"array","items":{"type":"string"},"description":"Phases (names or ids) to keep in the results file; default all"},"keep_results":{"type":"array","items":{"type":"string","enum":["displacements","stresses","pore_pressures","plastic_points","structures"]},"description":"Kinds of results to keep; default all. Leaving some out keeps a big model's results file small"}}""",
     [], true)
 {
     protected override ToolResult Run(ToolArgs a)
     {
         var s = Session;
+        if (a.OptString("my_licence") is { Length: > 0 } mine) LicenceNeeds.Remember(mine);
         switch (a.OptString("action") ?? "start")
         {
             case "status":
@@ -266,6 +270,7 @@ internal sealed class CalculateInPlaxisTool() : ModellerTool("calculate_in_plaxi
             default:
                 var errors = ModelChecks.Check(s.Get().Model ?? throw new InvalidOperationException("No model is open in the Modeller.")).Where(f => f.Level == "error").ToList();
                 if (errors.Count > 0) return ToolResult.Error("The model has errors to fix first: " + string.Join("; ", errors.Select(e => e.Text)));
+                if (LicenceNeeds.Stop(s.Get().Model!, LicenceNeeds.Mine, a.OptBool("run_anyway")) is { } stop) return ToolResult.Error(stop);
                 var run = s.StartRun(new PlaxisRun.Options(a.OptString("plaxis"), (int)Math.Clamp(a.OptLong("stored_steps") ?? 1, 1, 1000), a.OptBool("one_by_one", true), a.OptBool("keep_open"),
                     StudioServer.Keep(new JsonObject
                     {

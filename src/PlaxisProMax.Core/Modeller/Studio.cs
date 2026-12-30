@@ -383,6 +383,11 @@ public sealed class StudioServer : IDisposable
                     ["installs"] = new JsonArray(PlaxisRun.FindInputs().Select(i => (JsonNode)new JsonObject { ["product"] = i.Product, ["name"] = i.Name, ["path"] = i.Path }).ToArray()),
                     ["python"] = s.Python() is not null,
                 });
+            case ("GET", "api/licence"):
+                return Ok(LicenceNeeds.Describe(s.Get().Model, LicenceNeeds.Mine));
+            case ("POST", "api/licence"):
+                LicenceNeeds.Remember(Body(r)["licence"]?.ToString());
+                return Ok(LicenceNeeds.Describe(s.Get().Model, LicenceNeeds.Mine));
             case ("POST", "api/run"):
                 {
                     var body = Body(r);
@@ -511,7 +516,7 @@ public sealed class StudioServer : IDisposable
     }
 
     internal static JsonArray Findings(JsonObject model) =>
-        new(ModelChecks.Check(model).Select(f => (JsonNode)new JsonObject { ["level"] = f.Level, ["text"] = f.Text, ["object"] = f.Object }).ToArray());
+        new(ModelChecks.Check(model, LicenceNeeds.Mine).Select(f => (JsonNode)new JsonObject { ["level"] = f.Level, ["text"] = f.Text, ["object"] = f.Object }).ToArray());
 }
 
 /// <summary>The one Modeller of this program: made when first asked for (by the shortcut or the chat), then kept.</summary>

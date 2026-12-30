@@ -47,6 +47,12 @@ public sealed class AgentSettings
     /// <summary>Plaxis's own Python (python.exe), found by the installer. Empty: looked for again at start.</summary>
     public string PlaxisPython { get; set; } = "";
 
+    /// <summary>
+    /// The user's Plaxis licence: Standard, Advanced or Ultimate (Modeller.LicenceNeeds). Empty: not known. A model that
+    /// needs more is warned about before a run.
+    /// </summary>
+    public string PlaxisLicence { get; set; } = "";
+
     /// <summary>The model and effort a new chat starts on: "" for Claude Code's defaults.</summary>
     public string ChatModel { get; set; } = "";
     public string ChatEffort { get; set; } = "";
