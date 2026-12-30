@@ -20,6 +20,9 @@ public static class ModelChecks
         ["Hardening soil"] = ["E50", "Eoed", "Eur", "c", "phi"],
         ["HS small"] = ["E50", "Eoed", "Eur", "c", "phi", "G0", "gamma07"],
         ["Soft soil"] = ["lambda", "kappa", "phi"],
+        ["Soft soil creep"] = ["lambda", "kappa", "mu", "phi"],
+        ["Jointed rock"] = ["E1", "nu1", "E2", "nu2", "G2", "c_1", "phi_1", "dip_1"],
+        ["Hoek-Brown"] = ["E", "nu", "sigmaci", "mi", "GSI", "D"],
     };
     private static readonly Dictionary<string, string[]> StructNeeds = new(StringComparer.Ordinal)
     {
@@ -27,7 +30,7 @@ public static class ModelChecks
     };
     private static readonly Dictionary<string, string> MatKind = new(StringComparer.Ordinal)
     {
-        ["plate"] = "plate", ["anchor"] = "anchor", ["fixedanchor"] = "anchor", ["geogrid"] = "geogrid", ["embedded"] = "embedded", ["polygon"] = "soil",
+        ["plate"] = "plate", ["anchor"] = "anchor", ["fixedanchor"] = "anchor", ["geogrid"] = "geogrid", ["embedded"] = "embedded", ["polygon"] = "soil", ["tunnel"] = "plate",
     };
 
     public static IReadOnlyList<Finding> Check(JsonObject m)
@@ -62,6 +65,9 @@ public static class ModelChecks
                 else if (Num(mat, "gammaSat") < Num(mat, "gammaUnsat")) Warn($"Material '{name}': γ sat is below γ unsat.", Str(mat, "id"));
                 if (Num(mat, "nu") is { } nu && (nu < 0 || nu >= 0.5)) Error($"Material '{name}': ν' must be from 0 to below 0.5.", Str(mat, "id"));
                 if (Num(mat, "phi") is { } phi && (phi < 0 || phi > 60)) Warn($"Material '{name}': φ' = {F(phi)}° is unusual.", Str(mat, "id"));
+                if (Str(mat, "model") == "Hoek-Brown" && (Num(mat, "GSI") is < 0 or > 100 || Num(mat, "D") is < 0 or > 1)) Error($"Material '{name}': GSI is from 0 to 100 and D from 0 to 1.", Str(mat, "id"));
+                if (Str(mat, "model") == "Soft soil creep" && Num(mat, "mu") is { } mu && Num(mat, "kappa") is { } ka && Num(mat, "lambda") is { } la && !(mu < ka && ka < la)) Warn($"Material '{name}': μ* is normally below κ*, and κ* below λ*.", Str(mat, "id"));
+                if (new[] { "Einc", "cinc", "Suinc" }.Any(k => Num(mat, k) is not null and not 0) && Num(mat, "yref") is null) Error($"Material '{name}' grows with depth but has no reference level (y ref).", Str(mat, "id"));
                 if (Num(mat, "psi") is { } psi && Num(mat, "phi") is { } phi2 && psi > phi2) Error($"Material '{name}': ψ is larger than φ'.", Str(mat, "id"));
             }
         }
@@ -104,7 +110,7 @@ public static class ModelChecks
             var type = Str(s, "type") ?? "";
             var name = Str(s, "name") ?? id;
             var pts = (s["points"] as JsonArray)?.OfType<JsonArray>().Select(p => p.Select(v => D(v) ?? 0).ToArray()).ToList() ?? [];
-            int needPts = type switch { "pointload" or "fixedanchor" => 1, "polygon" or "surfaceload" => 3, _ => 2 };
+            int needPts = type switch { "pointload" or "fixedanchor" or "tunnel" or "hinge" => 1, "well" when d3 => 2, "polygon" or "surfdisp" or "surfaceload" => 3, _ => 2 };
             if (pts.Count < needPts) { Error($"'{name}' needs {needPts} point{(needPts == 1 ? "" : "s")}, it has {pts.Count}.", id); continue; }
             if (pts.Any(p => p.Length < (d3 ? 3 : 2))) { Error($"'{name}': each point needs {(d3 ? "x, y and z" : "x and y")}.", id); continue; }
             if (needPts == 2 && Dist(pts[0], pts[^1]) < 1e-6) Error($"'{name}' has no length.", id);
@@ -119,6 +125,26 @@ public static class ModelChecks
             if (xmin is not null && xmax is not null && pts.Any(p => p[0] < xmin - 1e-6 || p[0] > xmax + 1e-6)) Warn($"'{name}' goes outside the soil contour.", id);
             if (d3 && type == "plate" && pts.Count == 2 && (Num(s, "depth") ?? 0) <= 0) Error($"'{name}': a wall plate needs a depth.", id);
             if (d3 && type == "polygon" && (Num(s, "depth") ?? 0) <= 0) Error($"'{name}': a soil volume needs a depth.", id);
+            if (d3 && (type is "tunnel" or "drain" or "hinge")) Error($"'{name}': {type switch { "tunnel" => "tunnels", "drain" => "drains", _ => "hinges" }} are for 2D models only here. In 3D add them in Plaxis itself.", id);
+            if (type == "tunnel" && !d3)
+            {
+                var radius = Num(s, "radius") ?? 0;
+                if (radius <= 0) Error($"'{name}' has no radius.", id);
+                else if (xmin is not null && xmax is not null && (pts[0][0] - radius < xmin || pts[0][0] + radius > xmax)) Warn($"'{name}' goes outside the soil contour.", id);
+                else if (holes.Count > 0 && pts[0][1] + radius > holes.Max(h => Num(h, "top") ?? 0)) Warn($"'{name}' comes out of the ground.", id);
+            }
+            if (type == "hinge")
+            {
+                var joined = (s["plates"] as JsonArray)?.Select(x => x?.ToString()).ToList() ?? [];
+                var plates = joined.Select(j => structs.FirstOrDefault(q => Str(q, "id") == j && Str(q, "type") == "plate")).ToList();
+                if (joined.Count != 2 || joined[0] == joined[1] || plates.Any(q => q is null)) Error($"'{name}': pick the two plates it joins.", id);
+                else if (plates.Any(q => !((q!["points"] as JsonArray)?.OfType<JsonArray>().Any(e => Dist(e.Select(v => D(v) ?? 0).ToArray(), pts[0]) < 0.01) ?? false))) Error($"'{name}' is not at an end of both plates it joins.", id);
+                if (Str(s, "rotation") is "elastic" or "elastoplastic" && Num(s, "stiffness") is not > 0) Error($"'{name}' is a spring with no stiffness.", id);
+                if (Str(s, "rotation") == "elastoplastic" && Num(s, "Mp") is not > 0) Error($"'{name}' can yield but has no Mp.", id);
+            }
+            if (type == "drain" && Num(s, "head") is null) Warn($"'{name}' has no head: give the level the drain keeps the water at.", id);
+            if (type == "well" && Num(s, "Q") is not > 0) Error($"'{name}' has no discharge.", id);
+            if (type is "linedisp" or "surfdisp" && Num(s, "ux") is null && Num(s, "uy") is null && Num(s, "uz") is null) Warn($"'{name}' prescribes nothing: give ux or uy (0 holds it still).", id);
             if (type == "lineload" && Num(s, "qx") is null && Num(s, "qy") is null && Num(s, "qz") is null) Warn($"'{name}' has no load value.", id);
         }
         foreach (var w in Items(m, "waterlevels"))
@@ -139,7 +165,34 @@ public static class ModelChecks
             if (phases.Count == 1) Warn("Only the initial phase: add phases in Staged construction for the work to calculate.");
         }
         var layerIds = Enumerable.Range(0, counts.DefaultIfEmpty(0).Max()).Select(i => "layer" + i.ToString(CultureInfo.InvariantCulture));
-        var known = ids.Concat(layerIds).ToHashSet(StringComparer.Ordinal);
+        var tunnels = structs.Where(s => Str(s, "type") == "tunnel").Select(s => Str(s, "id") ?? "").ToList();
+        var soils = layerIds.Concat(structs.Where(s => Str(s, "type") == "polygon").Select(s => Str(s, "id") ?? "")).Concat(tunnels.Select(t => t + "/soil")).ToHashSet(StringComparer.Ordinal);
+        var known = ids.Concat(soils).ToHashSet(StringComparer.Ordinal);
+        var approaches = Items(m, "design_approaches").Select(a => Str(a, "id") ?? "").ToHashSet(StringComparer.Ordinal);
+        foreach (var a in Items(m, "design_approaches"))
+            foreach (var k in new[] { "c", "phi", "su", "load_permanent", "load_variable" })
+                if (Num(a, k) is { } v && v is <= 0 or > 5) Error($"Design approach '{Str(a, "name")}': a factor of {F(Num(a, k) ?? 0)} is out of range.");
+        var curves = Items(m, "multipliers");
+        var curveIds = curves.Select(c2 => Str(c2, "id") ?? "").ToHashSet(StringComparer.Ordinal);
+        foreach (var k in curves)
+        {
+            var name = Str(k, "name") ?? Str(k, "id") ?? "?";
+            if (Str(k, "signal") == "table")
+            {
+                var data = (k["data"] as JsonArray)?.OfType<JsonArray>().Where(r => r.Count >= 2).Select(r => (T: D(r[0]), V: D(r[1]))).ToList() ?? [];
+                if (data.Count < 2) Error($"Time curve '{name}' has no points.");
+                else if (data.Any(r => r.T is null || r.V is null)) Error($"Time curve '{name}' has a point that is not a number.");
+                else if (data.Zip(data.Skip(1)).Any(z => z.Second.T <= z.First.T)) Error($"Time curve '{name}': the times must go up.");
+            }
+            else if (Num(k, "frequency") is not > 0 || Num(k, "amplitude") is null) Error($"Time curve '{name}' needs an amplitude and a frequency.");
+        }
+        foreach (var s in structs)
+            if (Str(s, "multiplier") is { } mult)
+            {
+                var name = Str(s, "name") ?? Str(s, "id");
+                if (!curveIds.Contains(mult)) Error($"'{name}' uses a time curve that is not there.", Str(s, "id"));
+                else if ((Str(curves.First(k => Str(k, "id") == mult), "kind") == "displacement") != (Str(s, "type") is "linedisp" or "surfdisp")) Error($"'{name}': its time curve is for {(Str(s, "type") is "linedisp" or "surfdisp" ? "loads, not displacements" : "displacements, not loads")}.", Str(s, "id"));
+            }
         foreach (var p in phases.Skip(1))
         {
             var name = Str(p, "name") ?? "phase";
@@ -148,18 +201,60 @@ public static class ModelChecks
             if (Chain(phases, p) is false) Error($"Phase '{name}' is in a loop of phases that start from each other.", Str(p, "id"));
             if (Str(p, "calc") is "K0 procedure" or "Gravity loading") Error($"Phase '{name}': {Str(p, "calc")} is for the initial phase only.", Str(p, "id"));
             if (Str(p, "calc") == "Consolidation" && (Num(p, "time") ?? 0) <= 0) Warn($"Phase '{name}' is a consolidation with no time interval.", Str(p, "id"));
+            if (Str(p, "calc") == "Dynamic")
+            {
+                if (Num(p["dynamic"] as JsonObject, "time") is not > 0) Error($"Phase '{name}' is dynamic but has no duration in seconds.", Str(p, "id"));
+                if (!structs.Any(s => Str(s, "multiplier") is not null)) Warn($"Phase '{name}' is dynamic but nothing in the model has a time curve, so nothing shakes.", Str(p, "id"));
+            }
             if (Str(p, "water") is { } wl && !ids.Contains(wl)) Error($"Phase '{name}' uses a water level that is not there.", Str(p, "id"));
         }
         foreach (var p in phases)
             if (p["active"] is JsonObject active)
                 foreach (var kv in active)
                     if (!known.Contains(kv.Key)) Warn($"Phase '{Str(p, "name")}' switches '{kv.Key}', which is not in the model.", Str(p, "id"));
+        foreach (var p in phases)
+        {
+            var name = Str(p, "name") ?? "phase";
+            foreach (var kv in p["materials"] as JsonObject ?? [])
+            {
+                var target = structs.FirstOrDefault(s => Str(s, "id") == kv.Key);
+                var need = soils.Contains(kv.Key) ? "soil" : MatKind.GetValueOrDefault(Str(target, "type") ?? "", "");
+                if (kv.Value?.ToString() is not { } mid || !byId.TryGetValue(mid, out var pm)) Error($"Phase '{name}' gives '{kv.Key}' a material that is not in the model.", Str(p, "id"));
+                else { used.Add(mid); if (need == "") Error($"Phase '{name}' gives a material to '{kv.Key}', which takes none.", Str(p, "id")); else if ((Str(pm, "kind") ?? "soil") != need) Error($"Phase '{name}': '{Str(pm, "name")}' is not a {need} material.", Str(p, "id")); }
+            }
+            foreach (var kv in p["water_in"] as JsonObject ?? [])
+            {
+                if (!soils.Contains(kv.Key)) Error($"Phase '{name}' sets the water in '{kv.Key}', which is not a soil layer or polygon.", Str(p, "id"));
+                var w = kv.Value as JsonObject;
+                if (Str(w, "mode") is not ("global" or "dry" or "interpolate" or "head" or "pressure")) Error($"Phase '{name}': the water in '{kv.Key}' is not one of the choices.", Str(p, "id"));
+                if (Str(w, "mode") == "head" && Num(w, "head") is null) Error($"Phase '{name}': the water in '{kv.Key}' has no head.", Str(p, "id"));
+                if (Str(w, "mode") == "pressure" && (Num(w, "pref") is null || Num(w, "yref") is null)) Error($"Phase '{name}': the water pressure in '{kv.Key}' needs a value and its level.", Str(p, "id"));
+            }
+            foreach (var kv in p["contraction"] as JsonObject ?? [])
+            {
+                var t = structs.FirstOrDefault(s => Str(s, "id") == kv.Key);
+                if (Str(t, "type") != "tunnel") Error($"Phase '{name}' gives a ground loss to '{kv.Key}', which is not a tunnel.", Str(p, "id"));
+                else if (t!["contraction"] is null) Error($"Phase '{name}': switch on ground loss in the properties of '{Str(t, "name")}' first.", Str(p, "id"));
+                if (D(kv.Value) is null or < 0 or > 20) Error($"Phase '{name}': a ground loss is from 0 to 20 %.", Str(p, "id"));
+            }
+            if (Str(p, "design") is { Length: > 0 } da && !approaches.Contains(da)) Error($"Phase '{name}' uses a design approach that is not there.", Str(p, "id"));
+            if (p["settings"] is JsonObject set)
+            {
+                if (set["max_steps"] is not null && Num(set, "max_steps") is not (>= 1 and <= 100000)) Error($"Phase '{name}': the most steps is from 1 to 100000.", Str(p, "id"));
+                if (set["tolerance"] is not null && Num(set, "tolerance") is not (> 0 and <= 0.5)) Error($"Phase '{name}': the tolerated error is above 0 and at most 0.5 (Plaxis's own is 0.01).", Str(p, "id"));
+                else if (Num(set, "tolerance") > 0.03) Warn($"Phase '{name}': a tolerated error of {F(Num(set, "tolerance")!.Value)} is loose. Plaxis's own is 0.01.", Str(p, "id"));
+            }
+        }
+        if (phases.Count > 0 && Str(phases[0], "design") is { Length: > 0 }) Error("The initial phase can't have a design approach: the ground starts with its real strength.", Str(phases[0], "id"));
+        if (mats.Any(x => Str(x, "model") == "Soft soil creep" && used.Contains(Str(x, "id") ?? ""))) Info("Soft soil creep needs PLAXIS 2D Advanced or 3D Advanced, as Bentley lists it.");
+        if (phases.Any(p => Str(p, "calc") == "Dynamic")) Info("Dynamic phases need PLAXIS Ultimate, as Bentley lists it.");
+        if (phases.Any(p => Str(p, "calc") == "Consolidation" || Str(p, "calc") == "Fully coupled")) Info("Consolidation and coupled flow need PLAXIS Advanced, as Bentley lists it.");
         var anchors = structs.Where(s => Str(s, "type") is "anchor" or "fixedanchor").Select(s => Str(s, "id") ?? "").ToHashSet(StringComparer.Ordinal);
         foreach (var p in phases)
             if (p["prestress"] is JsonObject prestress)
                 foreach (var kv in prestress)
                     if (!anchors.Contains(kv.Key)) Warn($"Phase '{Str(p, "name")}' prestresses '{kv.Key}', which is not an anchor in the model.", Str(p, "id"));
-        foreach (var s in structs.Where(s => Str(s, "type") is not "polygon"))
+        foreach (var s in structs.Where(s => Str(s, "type") is not ("polygon" or "hinge")))
             if (phases.Count > 1 && !phases.Skip(1).Any(p => (p["active"] as JsonObject)?[Str(s, "id") ?? ""]?.GetValue<bool>() == true) && (phases[0]["active"] as JsonObject)?[Str(s, "id") ?? ""]?.GetValue<bool>() != true)
                 Info($"'{Str(s, "name")}' is never switched on in a phase.", Str(s, "id"));
 

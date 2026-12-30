@@ -57,6 +57,9 @@ public static class ModelEdit
                 twins[old] = id;
                 made.Add(id);
             }
+            // A copied hinge joins the copies of its plates.
+            foreach (var c in list.OfType<JsonObject>().Where(x => twins.ContainsValue(x["id"]?.ToString() ?? "")))
+                if (c["plates"] is JsonArray joined) c["plates"] = new JsonArray(joined.Select(j => (JsonNode)JsonValue.Create(twins.GetValueOrDefault(j?.ToString() ?? "", j?.ToString() ?? ""))!).ToArray());
             foreach (var (old, id) in twins) Follow(m, old, id, change.Phases, change.Mode == "mirror" && change.Axis == "x");
         }
         return (ModelFile.Validate(m), made);

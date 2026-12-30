@@ -74,7 +74,7 @@ public static class ResultsReport
                 files.Add((p.Title, file));
             }
             var text = Text(results, files);
-            var path = OfficeDocs.FreePath(folder, OfficeDocs.SafeName(title + " - report"), format);
+            var path = OfficeDocs.FreePath(folder, OfficeDocs.SafeName(title + " - report"), "." + format);
             var subtitle = "PLAXIS " + results["product"] + " calculation report" + (string.IsNullOrWhiteSpace(by) ? "" : "  ·  " + by.Trim());
             if (format == "pdf") OfficePdf.Write(path, title, subtitle, text, false); else OfficeDocx.Write(path, title, subtitle, text, false);
             return path;

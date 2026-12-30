@@ -60,7 +60,16 @@ internal sealed class OpenModellerTool() : ModellerTool("open_modeller",
 
 internal sealed class ModellerModelTool() : ModellerTool("modeller_model",
     "The model open in the Modeller as JSON (the .ppm format: product, contour, materials, boreholes with layers, structures, waterlevels, mesh, " +
-    "phases with their active objects, loads and anchor prestress), or one part of it by path such as \"materials\" or \"phases/id=p2\".",
+    "phases with their active objects, loads and anchor prestress), or one part of it by path such as \"materials\" or \"phases/id=p2\". Beyond the " +
+    "basics: structures also tunnel {points:[[x,y]], radius, segments, material (plate), interfaces, contraction:true}, drain {head}, well {Q, hmin, " +
+    "behaviour extraction|infiltration}, hinge {points:[[x,y]], plates:[id,id], rotation free|elastic|elastoplastic, stiffness, Mp}, linedisp {ux, uy}; a plate " +
+    "material with Mp (and Np) yields; soil models also Soft soil creep (lambda, kappa, mu), Hoek-Brown (E, nu, sigmaci, mi, GSI, D), Jointed rock (E1, nu1, " +
+    "E2, nu2, G2, c_1, phi_1, psi_1, dip_1...), and Einc, cinc, Suinc with yref for values that grow with depth. A phase can have materials {object: " +
+    "material}, water_in {layer0 or polygon id or tunnel id/soil: {mode dry|interpolate|head|pressure|global, head, yref, pref, pinc}}, contraction {tunnel: %}, " +
+    "settings {max_steps, tolerance, max_load_fraction, updated_mesh, ignore_undrained}, design (id in design_approaches [{id, name, c, phi, su, " +
+    "load_permanent, load_variable}]; it stays on in the phases that follow, \"\" ends it), and calc Dynamic with dynamic {time (s), steps, substeps, boundaries {xmin, xmax, " +
+    "ymin, ymax: viscous|free-field|compliant base|none}}. Time curves: multipliers [{id, name, kind load|displacement, signal harmonic|table, amplitude, " +
+    "frequency (Hz), phase (deg), data [[t, value]], data_type displacement|velocity|acceleration}], used by a load's or linedisp's multiplier.",
     """{"path":{"type":"string"}}""", [], false)
 {
     protected override ToolResult Run(ToolArgs a)
@@ -121,6 +130,118 @@ internal sealed class ModellerSaveTool() : ModellerTool("modeller_save",
             answer["script"] = script;
         }
         return new ToolResult(answer.ToJsonString());
+    }
+}
+
+internal sealed class ReadyModelTool() : ModellerTool("ready_model",
+    "Makes a complete Modeller model with its phases from a short form: excavation, embankment, slope, wall (retaining wall), footing (2D) or pit3d. " +
+    "Without kind it lists the forms with their values, units and ranges. Every value left out is an example value, never design data: say which ones you " +
+    "left and ask the user for the real ones. It replaces the model open in the Modeller (the user can undo).",
+    """{"kind":{"type":"string"},"values":{"type":"object"},"title":{"type":"string"}}""", [], false)
+{
+    protected override ToolResult Run(ToolArgs a)
+    {
+        if (a.OptString("kind") is not { Length: > 0 } kind) return new ToolResult(ReadyModels.Describe().ToJsonString());
+        var given = Node(a, "values") as JsonObject;
+        var model = ReadyModels.Make(kind, given, a.OptString("title"));
+        var s = Session;
+        s.New(model["product"]!.ToString());
+        s.Put(model);
+        var brief = Brief(s.Get());
+        brief["left_at_example_values"] = new JsonArray(ReadyModels.Kinds.First(k => k.Id == kind).Fields.Where(f => given?.ContainsKey(f.Key) != true).Select(f => (JsonNode)JsonValue.Create(f.Label + " (" + f.Key + ")")!).ToArray());
+        brief["findings"] = StudioServer.Findings(model);
+        return new ToolResult(brief.ToJsonString());
+    }
+}
+
+internal sealed class ImportToModellerTool() : ModellerTool("import_to_modeller",
+    "Brings a file into the Modeller's model: a section drawing (.dxf, .dwg) or a table of boreholes and soils (.xlsx, .csv). For a drawing, call it " +
+    "first with only path: it lists the layers and what each could be; then again with roles {drawing layer: ignore | soil layers | soil polygon | excavation | " +
+    "plate | anchor | geogrid | embedded | interface | load | water level} and scale (0.001 when the drawing is in mm), and dx, dy to move it. " +
+    "example_table saves an example table to fill in.",
+    """{"path":{"type":"string"},"roles":{"type":"object"},"scale":{"type":"number"},"dx":{"type":"number"},"dy":{"type":"number"},"example_table":{"type":"boolean"}}""", [], false)
+{
+    protected override ToolResult Run(ToolArgs a)
+    {
+        if (a.OptBool("example_table"))
+        {
+            Directory.CreateDirectory(ModelFile.Folder);
+            var file = OfficeDocs.FreePath(ModelFile.Folder, "Boreholes and soils (example)", ".xlsx");
+            File.WriteAllBytes(file, ModelImport.ExampleTable());
+            return new ToolResult(new JsonObject { ["saved"] = file }.ToJsonString());
+        }
+        var path = a.OptString("path") ?? throw new ArgumentException("Name the file to bring in.");
+        var bytes = File.ReadAllBytes(path);
+        var drawing = Path.GetExtension(path).ToLowerInvariant() is ".dxf" or ".dwg";
+        if (drawing && Node(a, "roles") is not JsonObject) return new ToolResult(ModelImport.LookAtDrawing(Path.GetFileName(path), bytes).ToJsonString());
+        var s = Session;
+        if (s.Get().Model is null) s.New("2D", Path.GetFileNameWithoutExtension(path));
+        double N(string k, double or) => ModelChecks.D(Node(a, k)) ?? or;
+        var (model, report) = drawing
+            ? ModelImport.AddDrawing(s.Get().Model!, Path.GetFileName(path), bytes, (JsonObject)Node(a, "roles")!, N("scale", 1), N("dx", 0), N("dy", 0))
+            : ModelImport.AddTable(s.Get().Model!, Path.GetFileName(path), bytes);
+        s.Put(model);
+        var brief = Brief(s.Get());
+        brief["report"] = report;
+        return new ToolResult(brief.ToJsonString());
+    }
+}
+
+internal sealed class ModellerCopyTool() : ModellerTool("modeller_copy",
+    "Copies, mirrors or moves objects of the Modeller's model: copy makes count new ones, each dx, dy (dz in 3D) further, such as a row of anchors or piles; " +
+    "mirror makes one about the line x = at (axis y in 3D: y = at); move shifts them. The new ones follow the old ones through the phases unless phases is false.",
+    """{"objects":{"type":"array","items":{"type":"string"},"description":"Ids of the structures, polygons or loads"},"mode":{"type":"string","enum":["copy","mirror","move"]},"dx":{"type":"number"},"dy":{"type":"number"},"dz":{"type":"number"},"count":{"type":"integer"},"at":{"type":"number"},"axis":{"type":"string","enum":["x","y"]},"phases":{"type":"boolean"}}""",
+    ["objects", "mode"], false)
+{
+    protected override ToolResult Run(ToolArgs a)
+    {
+        var s = Session;
+        double N(string k) => ModelChecks.D(Node(a, k)) ?? 0;
+        var (model, ids) = ModelEdit.Apply(s.Get().Model ?? throw new InvalidOperationException("No model is open in the Modeller."), a.StringList("objects"),
+            new ModelEdit.Change(a.OptString("mode") ?? "copy", N("dx"), N("dy"), N("dz"), (int)Math.Clamp(a.OptLong("count") ?? 1, 0, 100000), N("at"), a.OptString("axis") ?? "x", a.OptBool("phases", true)));
+        s.Put(model);
+        var brief = Brief(s.Get());
+        brief["objects"] = new JsonArray(ids.Select(i => (JsonNode)JsonValue.Create(i)!).ToArray());
+        return new ToolResult(brief.ToJsonString());
+    }
+}
+
+internal sealed class WhatIfTool() : ModellerTool("what_if_runs",
+    "What-if runs: calculates the Modeller's model again and again with one or two values changed, one case after another, and writes one comparison table (Excel) " +
+    "with displacements, forces and safety factors of every case. It uses Plaxis and its licence for all the cases in turn, so action plan (default) only lists " +
+    "the cases; tell the user how many there are before start. Then status now and then, or stop. vary: one or two of {what: material (object = material id, " +
+    "field such as E50) | length (object = wall or pile id, its new length) | water (metres up or down for every water table) | load (object, times this " +
+    "factor) | prestress (object = anchor id), values: [...]} or from, to, steps.",
+    """{"action":{"type":"string","enum":["plan","start","status","stop"]},"vary":{"type":"array","items":{"type":"object"}},"plaxis":{"type":"string"}}""", [], true)
+{
+    protected override ToolResult Run(ToolArgs a)
+    {
+        var s = Session;
+        JsonObject None() => new() { ["state"] = "none" };
+        switch (a.OptString("action") ?? "plan")
+        {
+            case "status": return new ToolResult((s.WhatIfRuns?.Status() ?? None()).ToJsonString());
+            case "stop": s.WhatIfRuns?.Stop(); return new ToolResult((s.WhatIfRuns?.Status() ?? None()).ToJsonString());
+            case "start": return new ToolResult(s.StartWhatIf(WhatIf.Read(Node(a, "vary") as JsonArray), new PlaxisRun.Options(a.OptString("plaxis"))).Status().ToJsonString());
+            default:
+                var (cases, _, _) = WhatIf.Plan(s.Get().Model ?? throw new InvalidOperationException("No model is open in the Modeller."), WhatIf.Read(Node(a, "vary") as JsonArray), "");
+                return new ToolResult(new JsonObject { ["count"] = cases.Count, ["cases"] = new JsonArray(cases.Select(c => (JsonNode)JsonValue.Create(c.Name)!).ToArray()) }.ToJsonString());
+        }
+    }
+}
+
+internal sealed class ResultsReportTool() : ModellerTool("results_report",
+    "Writes a calculation report in Word or PDF from a results file (.ppr) with no Plaxis: soils, structures, phases and how each ended, displacements, safety " +
+    "factors, and the largest and smallest force of every structure over all phases. By default the Modeller model's results. Pictures of the results are added " +
+    "from the Viewer's own Report button.",
+    """{"path":{"type":"string"},"format":{"type":"string","enum":["docx","pdf"]},"title":{"type":"string"},"by":{"type":"string"},"folder":{"type":"string"}}""", [], false)
+{
+    protected override ToolResult Run(ToolArgs a)
+    {
+        var path = a.OptString("path") ?? (Session.Get().Path is { } mp ? ModelFile.ResultsPath(mp) : null)
+            ?? throw new InvalidOperationException("Name the results file (.ppr).");
+        var saved = ResultsReport.Write(StudioFiles.ReadResults(path), a.OptString("format") ?? "docx", a.OptString("folder") ?? Path.GetDirectoryName(Path.GetFullPath(path)), a.OptString("title"), a.OptString("by"), []);
+        return new ToolResult(new JsonObject { ["saved"] = saved }.ToJsonString());
     }
 }
 
@@ -210,6 +331,7 @@ internal static class ResultsSummary
                 }
                 o[list] = outList;
             }
+            if (p["ended"] is not null && p["ended"]!.ToString() != "OK") o["note"] = "This phase did not end OK: do not use its figures.";
             if (p["anchors"] is JsonArray anchors && anchors.Count > 0)
                 o["anchors"] = new JsonArray(anchors.OfType<JsonObject>().Select(x => (JsonNode)new JsonObject { ["struct"] = x["struct"]?.DeepClone(), ["kind"] = x["kind"]?.DeepClone(), ["F"] = x["F"]?.DeepClone() }).ToArray());
             phases.Add(o);
@@ -217,7 +339,7 @@ internal static class ResultsSummary
         return new JsonObject
         {
             ["title"] = r["title"]?.DeepClone(), ["product"] = r["product"]?.DeepClone(), ["plaxis"] = r["plaxis"]?.DeepClone(),
-            ["sample"] = r["sample"]?.DeepClone(), ["units"] = r["units"]?.DeepClone(), ["phases"] = phases, ["missing"] = r["missing"]?.DeepClone(),
+            ["sample"] = r["sample"]?.DeepClone(), ["units"] = r["units"]?.DeepClone(), ["phases"] = phases, ["largest_and_smallest_forces"] = ResultsReport.Envelope(r), ["missing"] = r["missing"]?.DeepClone(),
         };
     }
 
@@ -276,7 +398,15 @@ internal static class ModelPath
         }
     }
 
-    private static IEnumerable<string> Parts(string path) => path.Split(new[] { '/', '.' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+    private static List<string> Parts(string path)
+    {
+        var parts = Split(path).ToList();
+        // A tunnel's inside is one name with a slash in it: phases/id=p2/active/tun1/soil.
+        if (parts.Count >= 2 && parts[^1] == "soil" && parts[0] == "phases") { parts[^2] += "/soil"; parts.RemoveAt(parts.Count - 1); }
+        return parts;
+    }
+
+    private static IEnumerable<string> Split(string path) => path.Split(new[] { '/', '.' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
         .SelectMany(p => p.Contains('[') ? p.Replace("]", "").Split('[', StringSplitOptions.RemoveEmptyEntries) : [p]);
 
     private static JsonNode? Step(JsonNode? at, string part, string path, bool create = false) => at switch

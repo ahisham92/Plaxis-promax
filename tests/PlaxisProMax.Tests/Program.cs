@@ -7,6 +7,8 @@ void Check(string name, bool ok, string detail = "")
 
 void Section(string name, Action<Action<string, bool, string>> run)
 {
+    // A word after the program's name runs only the sections with it in their name, while fixing something.
+    if (args.Length > 0 && !args.Any(a => name.Contains(a, StringComparison.OrdinalIgnoreCase))) return;
     try { run(Check); }
     catch (Exception ex) { Check(name + ": ran to the end", false, ex.ToString()); }
 }
@@ -25,6 +27,7 @@ PlaxisProMax.Chat.CrewStats.PathOverride = Path.Combine(scratch, "crew-stats.jso
 
 Section("approvals", ApprovalTests.Run);
 Section("modeller and viewer", ModellerTests.Run);
+Section("options of 0.7.0", OptionsTests.Run);
 Section("kept code", CodeLibraryTests.Run);
 Section("mcp http", McpHttpTests.Run);
 Section("plaxis link", PlaxisLinkTests.Run);

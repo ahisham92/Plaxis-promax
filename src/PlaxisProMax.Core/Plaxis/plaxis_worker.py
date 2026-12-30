@@ -465,7 +465,7 @@ def op_create_boreholes(args):
     g_i.gotosoil()
     is_3d = _safe(lambda: s_i.is_3d, False)
     materials = {_label(m): m for m in _safe(lambda: list(g_i.Materials), [])}
-    layer_count = len(_safe(lambda: list(g_i.SoilLayers), []))
+    layer_count = len((_safe(lambda: list(g_i.SoilLayers), []) or _safe(lambda: list(g_i.Soillayers), [])))
     made = []
     for h_index, hole in enumerate(holes):
         x = float(hole["x"])
@@ -490,7 +490,7 @@ def op_create_boreholes(args):
             except Exception as ex:
                 notes.append("level {} ({}): {}".format(i, level, _one_line(ex)))
         if h_index == 0:
-            soil_layers = _safe(lambda: list(g_i.SoilLayers), [])
+            soil_layers = (_safe(lambda: list(g_i.SoilLayers), []) or _safe(lambda: list(g_i.Soillayers), []))
             for i, layer in enumerate(layers[: len(soil_layers)]):
                 mat = materials.get(layer.get("material") or "")
                 if mat is None:

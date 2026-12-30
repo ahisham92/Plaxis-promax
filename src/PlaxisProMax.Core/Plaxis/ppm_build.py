@@ -533,7 +533,7 @@ def _boreholes(g_i, model, mats, log, is_3d, objects):
         if len(layers) != layer_count:
             log.refuse(name, "layers", "{} layers given, the model has {}; boreholes must have the same layers (a layer can be 0 thick)".format(len(layers), layer_count))
         if index == 0:
-            soil_layers = _list(lambda: g_i.SoilLayers)
+            soil_layers = _list(lambda: g_i.SoilLayers) or _list(lambda: g_i.Soillayers)
             for i, layer in enumerate(soil_layers):
                 # The Modeller calls the layers layer0, layer1... in its phases: a stage can switch a whole layer off.
                 soil = getattr(layer, "Soil", None)
