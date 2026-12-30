@@ -40,12 +40,14 @@ internal sealed partial class ChatWindow : Window, IApprovalAsker
     private Conversation _conversation;
     private bool _busy;
     private readonly bool _sample;
+    private readonly bool _extra;
     private MarkdownView? _lastAnswer;
     private readonly System.Text.StringBuilder _turnText = new();
 
-    public ChatWindow(PlaxisLink link, PlaxisInstall.StartArgs start, Func<ChatMcp> mcp, bool sample = false)
+    public ChatWindow(PlaxisLink link, PlaxisInstall.StartArgs start, Func<ChatMcp> mcp, bool sample = false, ChatWindow? beside = null)
     {
         _sample = sample;
+        _extra = beside is not null;
         _link = link;
         _start = start;
         _mcp = mcp;
@@ -107,9 +109,12 @@ internal sealed partial class ChatWindow : Window, IApprovalAsker
 
         RestorePlace();
         Closing += (_, _) => SavePlace();
-        if (!sample) AttachBridge();
-        _link.ConnectionChanged += connected => Dispatcher.BeginInvoke(() => ShowPlaxis(connected));
-        if (!sample) Loaded += async (_, _) => await StartAsync();
+        if (!sample && !_extra) AttachBridge();
+        void Connection(bool connected) => Dispatcher.BeginInvoke(() => ShowPlaxis(connected));
+        _link.ConnectionChanged += Connection;
+        Closed += (_, _) => _link.ConnectionChanged -= Connection;
+        if (!sample) OpenedWindow(beside);
+        if (!sample) Loaded += async (_, _) => { if (beside is null) await StartAsync(); else await StartExtraAsync(beside); };
         Closed += (_, _) =>
         {
             _crew?.Dispose();
@@ -158,7 +163,7 @@ internal sealed partial class ChatWindow : Window, IApprovalAsker
             _plaxisState.Text = "Not connected to Plaxis";
             return;
         }
-        SnapFirstTime();
+        if (!_extra) SnapFirstTime();
         var file = Path.GetFileNameWithoutExtension(s["filename"]?.ToString() ?? "");
         var project = file.Length > 0 ? file : s["title"]?.ToString() ?? "new project";
         _plaxisState.Text = $"{s["product"]} {s["version"]} · {project}";
@@ -174,6 +179,8 @@ internal sealed partial class ChatWindow : Window, IApprovalAsker
         var title = string.IsNullOrEmpty(file) ? "Unsaved project" : Path.GetFileNameWithoutExtension(file);
         if (_conversation.Key == key && _messages.Children.Count > 0) return;
         _conversation = ChatStore.Load(key, title);
+        // Its latest chat may be the one another window works in.
+        if (WindowOf(_conversation.File, _conversation.Id) is not null) _conversation = ChatStore.New(key, title);
         _engine?.Dispose();
         _engine = null;
         _messages.Children.Clear();
@@ -335,14 +342,14 @@ internal sealed partial class ChatWindow : Window, IApprovalAsker
         if (plan is null && typed) LearnFrom(raw);
         // A task that changes the project is first written as a brief to check (the setting in the ⋯ menu).
         if (plan is null && typed && StartBrief(raw, text, files)) return;
-        _mcp().NewTask();
+        NewTask(raw);
         _strip.Heard();
         SetBusy(true);
         _turnStart = DateTime.UtcNow;
         _lastActivity = DateTime.UtcNow;
         if (plan is not null) { _ = SendAsync(plan); return; }
         // A coordinator hears with each message which jobs are at work and what they changed so far (JobTruth).
-        _ = SendAsync(text + hint + TakeAsides() + (IsCoordinator && _crew is { } crew ? JobTruth.Note(crew.Board.Snapshot()) : ""));
+        _ = SendAsync(text + hint + TakeAsides() + TakeUndone() + (IsCoordinator && _crew is { } crew ? JobTruth.Note(crew.Board.Snapshot()) : ""));
     }
 
     private async Task SendAsync(string text)
@@ -424,7 +431,9 @@ internal sealed partial class ChatWindow : Window, IApprovalAsker
     private void SetBusy(bool busy)
     {
         _busy = busy;
-        if (!_sample) Modeller.ChatBridge.Busy(busy);
+        if (!_sample) HoldTurn(busy);
+        if (busy) HideUndoAll();
+        if (!_sample && !_extra) Modeller.ChatBridge.Busy(busy);
         _send.Visibility = busy ? Visibility.Collapsed : Visibility.Visible;
         _stop.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         _working.Text = busy ? "Working…" : "";
@@ -521,6 +530,7 @@ internal sealed partial class ChatWindow : Window, IApprovalAsker
         if (lost.Length > 0 && Autopilot.LostAccess(lost)) _crew?.AutopilotLostAccess(lost);
         else _crew?.AutopilotTurnEnded(stopped, !failed);
         ShrinkIfLong(stopped, failed);
+        ShowUndoAll();
     }
 
     private void OnExited(string errors)
@@ -548,10 +558,11 @@ internal sealed partial class ChatWindow : Window, IApprovalAsker
         _engine = null;
         Remember(_conversation);
         _contextTokens = 0;
-        _conversation = ChatStore.New(_conversation.Key, _conversation.Title);
+        _conversation = ChatStore.New(_conversation.Key, _conversation.Title, _extra ? ChatTypes.Simple : null);
         _messages.Children.Clear();
         AttachCrew();
-        Note(IsCoordinator ? $"New chat with a coordinator: bigger requests are split into jobs that {ChatJobs.Names.Coordinator} hands to the workers. Settings > Crew changes that."
+        if (_extra) Note(ExtraNote);
+        else Note(IsCoordinator ? $"New chat with a coordinator: bigger requests are split into jobs that {ChatJobs.Names.Coordinator} hands to the workers. Settings > Crew changes that."
             : "New simple chat: one chat does all the work itself. Settings > Crew changes that.");
     }
 
@@ -709,7 +720,7 @@ internal sealed partial class ChatWindow : Window, IApprovalAsker
                 SettleOnPhone(ref phoneId, said);
             }
             AskOnPhone(request, id => phoneId = id, (a, said) => Answer(a, said + " (on your phone)"));
-            if (!_sample) pageId = Modeller.ChatBridge.Asking(request.Title, request.Reason,
+            if (!_sample && !_extra) pageId = Modeller.ChatBridge.Asking(request.Title, request.Reason,
                 allow => Dispatcher.BeginInvoke(() => Answer(allow ? ApprovalAnswer.Allow : ApprovalAnswer.Deny, allow ? "Allowed (in the Modeller)." : "Not allowed (in the Modeller).")));
             allow.Click += (_, _) => Answer(ApprovalAnswer.Allow, "Allowed.");
             task.Click += (_, _) => Answer(ApprovalAnswer.AllowRestOfTask, "Allowed for the rest of this task.");

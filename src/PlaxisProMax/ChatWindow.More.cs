@@ -38,7 +38,7 @@ internal sealed partial class ChatWindow : IHistoryHost
         _center.SizeChanged += (_, _) => SizeDrawer();
         _promptPanel.SetResourceReference(Border.BackgroundProperty, Brand.K.Raised);
         _promptPanel.SetResourceReference(Border.BorderBrushProperty, Brand.K.Border);
-        _shownWindow = this;
+        if (!_extra) _shownWindow = this;
         Closed += (_, _) =>
         {
             _routineTimer?.Stop();
@@ -61,12 +61,12 @@ internal sealed partial class ChatWindow : IHistoryHost
             menu.Items.Add(item);
         }
         Item("Chat history", "Every saved chat of this project (or all projects): search, open, rename, pin, export, delete.", OpenDrawer);
-        Item("Notes", "What you asked Plaxis ProMax to remember, for all projects and for this one.", OpenNotes);
-        Item("Routines", "Work the crew does by itself at a set time, such as a nightly calculation.", OpenRoutines);
+        if (!_extra) Item("Notes", "What you asked Plaxis ProMax to remember, for all projects and for this one.", OpenNotes);
+        if (!_extra) Item("Routines", "Work the crew does by itself at a set time, such as a nightly calculation.", OpenRoutines);
         Item("Saved prompts", "Prompts you saved to use again.", TogglePrompts);
         menu.Items.Add(BriefMenu());
         menu.Items.Add(new Separator());
-        Item("Run self-test", "Checks the license, Claude Code, the connection to Plaxis, every tool that only reads, and the files it can make. Nothing in your project changes.", RunSelfTest);
+        if (!_extra) Item("Run self-test", "Checks the license, Claude Code, the connection to Plaxis, every tool that only reads, and the files it can make. Nothing in your project changes.", RunSelfTest);
         Item("Beside Plaxis", "Puts this window, slim, beside the open PLAXIS Input or Output window. Plaxis itself is not moved.", () => { if (!SnapBesidePlaxis()) Note("No PLAXIS Input or Output window is open to stand beside."); });
         Item("Open folders", "Where Plaxis ProMax keeps your files, bugs, kept code and chats.", () => UserFoldersWindow.Open(this));
         menu.Items.Add(new Separator());
@@ -121,7 +121,8 @@ internal sealed partial class ChatWindow : IHistoryHost
     string IHistoryHost.CurrentFile => _conversation.File;
 
     string? IHistoryHost.StateOf(string file) =>
-        !string.Equals(file, _conversation.File, StringComparison.OrdinalIgnoreCase) ? null
+        WindowOf(file) is { } window && window != this ? window._busy ? "Working" : "Open in another window"
+        : !string.Equals(file, _conversation.File, StringComparison.OrdinalIgnoreCase) ? null
         : _busy ? "Working" : _crew is { JobsOpen: true } ? "Jobs at work" : null;
 
     void IHistoryHost.NewChat()
@@ -146,6 +147,12 @@ internal sealed partial class ChatWindow : IHistoryHost
             CloseDrawer();
             return;
         }
+        if (WindowOf(chat.File) is { } window)
+        {
+            CloseDrawer();
+            window.ToFront();
+            return;
+        }
         if (!CanLeaveChat(out var why))
         {
             CloseDrawer();
@@ -156,6 +163,12 @@ internal sealed partial class ChatWindow : IHistoryHost
         {
             CloseDrawer();
             AddNote("That chat couldn't be read. Open the history again.", Brand.K.Muted);
+            return;
+        }
+        if (_extra && (ChatTypes.Of(conv) != ChatTypes.Simple || conv.Jobs is { Count: > 0 }))
+        {
+            CloseDrawer();
+            AddNote("That chat has a coordinator, which works in the main window. Open it there.", Brand.K.Muted);
             return;
         }
         ShowChat(conv);
@@ -186,6 +199,13 @@ internal sealed partial class ChatWindow : IHistoryHost
             ChatStore.Save(_conversation, touch: false);
             return;
         }
+        if (WindowOf(file) is { } window)
+        {
+            change(window._conversation);
+            window.Save();
+            window.ShowTitle();
+            return;
+        }
         if (ChatStore.Read(file) is not { } conv) return;
         change(conv);
         ChatStore.Save(conv, touch: false);
@@ -195,6 +215,7 @@ internal sealed partial class ChatWindow : IHistoryHost
     {
         var current = string.Equals(file, _conversation.File, StringComparison.OrdinalIgnoreCase);
         if (current && !CanLeaveChat(out _)) return false;
+        if (!current && WindowOf(file) is not null) return false;
         if (!ChatStore.Delete(file)) return false;
         if (current) NewChat();
         return true;
@@ -203,7 +224,7 @@ internal sealed partial class ChatWindow : IHistoryHost
     /// <summary>Changes a saved chat (the Notes window edits or deletes a summary): the open chat in place, others in their file.</summary>
     internal static bool ChangeSaved(string file, Action<Conversation> change)
     {
-        if (_shownWindow is { } window && string.Equals(window._conversation.File, file, StringComparison.OrdinalIgnoreCase))
+        if (WindowOf(file) is { } window)
         {
             change(window._conversation);
             window.Save();

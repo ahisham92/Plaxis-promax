@@ -102,8 +102,8 @@ internal sealed partial class ChatWindow
     private void RunText(string text, bool approved = false)
     {
         if (_claude is null) return;
-        _mcp().NewTask();
-        if (approved) _mcp().ApproveTask();
+        NewTask("");
+        if (approved) _mcp().ApproveTask(ChatKey);
         _strip.Heard();
         SetBusy(true);
         _turnStart = DateTime.UtcNow;

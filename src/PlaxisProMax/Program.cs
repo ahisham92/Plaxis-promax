@@ -14,7 +14,7 @@ namespace PlaxisProMax;
 /// </summary>
 internal static class Program
 {
-    public const string Version = "0.6.0";
+    public const string Version = "0.7.0";
 
     /// <summary>The arguments this start had, so Restart to update starts the new version the same way.</summary>
     public static string[] Args { get; private set; } = [];
@@ -133,6 +133,7 @@ internal static class Program
     private sealed class DeferredAsker(Func<IApprovalAsker?> window) : IApprovalAsker
     {
         public Task<ApprovalAnswer> AskAsync(ApprovalRequest request, CancellationToken ct) =>
-            window() is { } w ? w.AskAsync(request, ct) : Task.FromResult(ApprovalAnswer.Deny);
+            // Each chat asks in its own window; one that has closed can't answer, so its step is declined.
+            (request.Chat.Length > 0 ? ChatWindow.WithKey(request.Chat) : window()) is { } w ? w.AskAsync(request, ct) : Task.FromResult(ApprovalAnswer.Deny);
     }
 }

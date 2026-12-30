@@ -253,7 +253,7 @@ public sealed class ToolRegistry
             "(those stay marked, so the next call carries on); stored_steps 1 keeps only each phase's last step, so the files stay small.",
             """{"phases":{"type":"array","items":{"type":"string"}},"one_by_one":{"type":"boolean","description":"One phase at a time, saving after each; a failure stops only the phases that build on it."},"stored_steps":{"type":"integer","description":"Steps kept per phase (MaxStepsStored); 1 for big models."},"save":{"type":"boolean","description":"Save after calculating (one_by_one saves after each phase unless false)."}}""",
             [], true, 24 * 3600),
-        new WorkerTool("undo", "Undoes the last Plaxis steps (Plaxis's own undo).", """{"steps":{"type":"integer"}}""", [], true, 60),
+        new UndoTool(),
         // Projects
         new WorkerTool("new_project", "Starts a new, empty Plaxis project in Input.", "{}", [], true, 120),
         new WorkerTool("open_project", "Opens a Plaxis project file (.p2dx / .p3d).", """{"path":{"type":"string"}}""", ["path"], true, 600),

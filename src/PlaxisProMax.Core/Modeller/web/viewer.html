@@ -38,6 +38,8 @@
   .phase-pick select { height: 28px; border: 1px solid var(--border); border-radius: 6px; background: var(--field); padding: 0 6px; max-width: 250px; }
   .phase-pick .btn { height: 28px; padding: 0 6px; }
   .tablewrap { max-height: 62vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+  .note { background: var(--accent-soft); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; display: flex; gap: 10px; }
+  .note svg { width: 18px; height: 18px; flex: none; color: var(--accent); }
   .samplebar { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); background: color-mix(in srgb, var(--warn) 16%, var(--bg)); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); border-radius: 8px; padding: 5px 12px; font-weight: 600; font-size: 12px; }
 </style>
 </head>
@@ -90,15 +92,19 @@ const TYPES = [
   { key: "plate:Q", group: "Structures", label: "Plates: shear force Q", unit: "kN/m", at: "plate", field: "Q", icon: "chart" },
   { key: "plate:N", group: "Structures", label: "Plates: axial force N", unit: "kN/m", at: "plate", field: "N", icon: "chart" },
   { key: "plate:Ux", group: "Structures", label: "Plates: displacement ux", unit: "m", at: "plate", field: "Ux", icon: "chart" },
+  ...["M", "Q", "N"].map((f) => ({ key: "env:" + f, group: "Structures", label: "Plates: largest and smallest " + f + ", all phases", unit: f === "M" ? "kN m/m" : "kN/m", at: "env", field: f, icon: "envelope" })),
+  { key: "env:F", group: "Structures", label: "Anchors: largest and smallest force, all phases", unit: "kN", at: "env", field: "F", icon: "envelope" },
   { key: "anchors", group: "Structures", label: "Anchor forces", unit: "kN", at: "anchor", icon: "anchor" },
 ];
 const typeOf = (k) => TYPES.find((t) => t.key === k);
 
 // ---- State --------------------------------------------------------------------------------------------------------
-let pack = null, fileName = "";
+let pack = null, fileName = "", packKey = "", rawFile = null;
+// The second view, beside the first: another phase of this file, or a phase of another file. {pack, name, phase, cache}
+let other = null;
 const ui = { phase: 0, type: "Utot", shading: true, contours: false, arrows: false, meshLines: false, onDeformed: false, scale: 1, autoScale: 1, labels: true,
   tool: null, sectionPts: [], section: null, curve: null, probe: null, view3d: "3d", plane: { axis: "y", at: 27 } };
-const cache = new Map();
+let cache = new Map();
 const is3D = () => pack && pack.product === "3D";
 const phase = () => pack.phases[ui.phase];
 const usable = (p) => !!(p && p.nodes && p.nodes.x && p.nodes.x.length);
@@ -108,7 +114,7 @@ async function loadBuffer(buf, name) {
   let p;
   try { p = await PP.readPack(buf); } catch (e) { PP.toast("This is not a Plaxis ProMax results file (.ppr)."); return; }
   if (p.format !== "ppr") { PP.toast("This is not a Plaxis ProMax results file (.ppr)."); return; }
-  pack = p; fileName = name || ""; cache.clear();
+  pack = p; fileName = name || ""; packKey = ""; rawFile = buf; other = null; cache = new Map();
   ui.phase = Math.max(0, pack.phases.map(usable).lastIndexOf(true));
   const last = pack.phases[ui.phase];
   if (last && last.calc === "Safety" && ui.phase > 0) ui.phase--;
@@ -125,8 +131,24 @@ function activeIn(id, phId) {
   let p = byId(phId); const seen = new Set();
   while (p && !seen.has(p.id)) { seen.add(p.id); if (p.active && id in p.active) return p.active[id]; p = byId(p.parent); }
   const s = (pack.model.structures || []).find((q) => q.id === id);
-  return !!(s && s.type === "polygon");
+  return !!(s && s.type === "polygon") || String(id).startsWith("layer") || String(id).endsWith("/soil");
 }
+/** The soil layer at a point (from the boreholes), as the Modeller names it. */
+function layerAt(x, y) {
+  const hs = [...(pack.model.boreholes || [])].sort((a, b) => a.x - b.x); if (!hs.length) return null;
+  const at = (i) => { const lv = (h) => i < 0 ? h.top ?? 0 : ((h.layers || [])[i] || {}).bottom ?? -Infinity;
+    if (x <= hs[0].x) return lv(hs[0]); if (x >= hs[hs.length - 1].x) return lv(hs[hs.length - 1]);
+    for (let k = 0; k < hs.length - 1; k++) if (x <= hs[k + 1].x) return lv(hs[k]) + (lv(hs[k + 1]) - lv(hs[k])) * (x - hs[k].x) / ((hs[k + 1].x - hs[k].x) || 1); };
+  for (let i = 0; i < (hs[0].layers || []).length; i++) if (y >= at(i) - 1e-9) return i;
+  return null;
+}
+const ring = (s, n = 48) => Array.from({ length: n }, (_, i) => [s.points[0][0] + s.radius * Math.cos(2 * Math.PI * i / n), s.points[0][1] + s.radius * Math.sin(2 * Math.PI * i / n)]);
+/** Soil polygons that are there in a phase: fill above the ground, or another soil in it. */
+function placed(p) {
+  const mp = modelPhase(p);
+  return (pack.model.structures || []).filter((s) => s.type === "polygon" && (!mp || activeIn(s.id, mp.id)));
+}
+function topOfModel() { return Math.max(pack.model.contour.ymax ?? 0, ...(pack.model.boreholes || []).map((b) => b.top ?? 0), ...(is3D() ? [] : (pack.model.structures || []).filter((s) => s.type === "polygon").flatMap((s) => s.points.map((q) => q[1])))); }
 function ground(x) {
   const hs = [...(pack.model.boreholes || [])].sort((a, b) => a.x - b.x);
   if (!hs.length) return Infinity;
@@ -135,11 +157,16 @@ function ground(x) {
 }
 function gone(p) {
   const mp = modelPhase(p); if (!mp) return [];
-  return (pack.model.structures || []).filter((s) => s.type === "polygon" && !s.material && !activeIn(s.id, mp.id));
+  // Switched off: dug out, or not placed yet. Below the ground both leave a hole.
+  const all = (pack.model.structures || []).filter((s) => s.type === "polygon" && !activeIn(s.id, mp.id));
+  const tunnels = is3D() ? [] : (pack.model.structures || []).filter((s) => s.type === "tunnel" && !activeIn(s.id + "/soil", mp.id)).map((s) => ({ points: ring(s) }));
+  return [...all, ...tunnels];
 }
 function keepFn(p) {
-  const c = pack.model.contour, holes = gone(p);
-  return (x, y) => x >= c.xmin - 1e-6 && x <= c.xmax + 1e-6 && y <= ground(x) + 1e-6 && !holes.some((h) => PP.inside(h.points, x, y));
+  const c = pack.model.contour, holes = gone(p), fill = placed(p), mp = modelPhase(p);
+  const off = new Set(mp ? Array.from({ length: Math.max(0, ...(pack.model.boreholes || []).map((b) => (b.layers || []).length)) }, (_, i) => i).filter((i) => !activeIn("layer" + i, mp.id)) : []);
+  return (x, y) => x >= c.xmin - 1e-6 && x <= c.xmax + 1e-6 && !holes.some((h) => PP.inside(h.points, x, y)) &&
+    (fill.some((h) => PP.inside(h.points, x, y)) || (y <= ground(x) + 1e-6 && !(off.size && off.has(layerAt(x, y)))));
 }
 /** Display mesh over the nodes (or stress points) of a phase: drawn only, Plaxis's own elements are not in the file. */
 function meshFor(p, at) {
@@ -177,7 +204,29 @@ function available(p, t) {
   if (t.at === "sp-plastic") return !!(p.sp && p.sp.Plastic);
   if (t.at === "plate") return (p.plates || []).some((q) => q[t.field]);
   if (t.at === "anchor") return (p.anchors || []).length > 0;
+  if (t.at === "env") return t.field === "F" ? pack.phases.some((q) => counts(q) && (q.anchors || []).length) : !is3D() && pack.phases.some((q) => counts(q) && (q.plates || []).some((r) => r[t.field]));
   return false;
+}
+/** A phase whose forces count for design: it ended OK, and is no safety phase (its soil is weaker than real). */
+const counts = (p) => usable(p) && p.calc !== "Safety" && (!p.ended || p.ended === "OK");
+const memberName = (r) => { const s = r.struct && (pack.model.structures || []).find((q) => q.id === r.struct); return s ? s.name : r.name; };
+/** Largest and smallest value of a force at every point of every plate over the phases that count, and per structure with the phase. */
+function envelope(field) {
+  const key = "env:" + field; if (cache.has(key)) return cache.get(key);
+  const parts = new Map(), who = new Map();
+  for (const p of pack.phases) {
+    if (!counts(p)) continue;
+    const take = (name, v) => { const w = who.get(name) || { name, mx: -Infinity, mn: Infinity }; if (v > w.mx) { w.mx = v; w.mxIn = p.name; } if (v < w.mn) { w.mn = v; w.mnIn = p.name; } who.set(name, w); };
+    if (field === "F") { for (const a of p.anchors || []) if (a.F != null) take(memberName(a), a.F); continue; }
+    for (const pl of p.plates || []) {
+      const v = pl[field]; if (!v) continue;
+      const id = pl.name + "|" + pl.x.length, was = parts.get(id) || { name: pl.name, struct: pl.struct, x: pl.x, y: pl.y, max: v.map(() => null), min: v.map(() => null) };
+      v.forEach((q, i) => { if (q == null) return; if (was.max[i] == null || q > was.max[i]) was.max[i] = q; if (was.min[i] == null || q < was.min[i]) was.min[i] = q; take(memberName(pl), q); });
+      parts.set(id, was);
+    }
+  }
+  const out = { parts: [...parts.values()], who: [...who.values()] };
+  cache.set(key, out); return out;
 }
 function extremes(vals) { let mn = Infinity, mx = -Infinity, imn = -1, imx = -1; for (let i = 0; i < vals.length; i++) { const v = vals[i]; if (v == null) continue; if (v < mn) { mn = v; imn = i; } if (v > mx) { mx = v; imx = i; } } return { mn, mx, imn, imx }; }
 function maxDisp(p) { const u = p.node && p.node.Utot; if (!u) return 0; let m = 0; for (const v of u) if (v > m) m = v; return m; }
@@ -200,14 +249,14 @@ function fit() {
   if (is3D()) {
     if (ui.view3d === "3d") v3.fit([c.xmin, c.ymin, c.zmin ?? -30], [c.xmax, c.ymax, 0]);
     else { const r = planeRect(); v2.fit(r[0], r[1], r[2], r[3], 70); }
-  } else v2.fit(c.xmin, c.ymin ?? -30, c.xmax, Math.max(c.ymax ?? 0, ...((pack.model.boreholes || []).map((b) => b.top ?? 0))), 70);
+  } else v2.fit(c.xmin, c.ymin ?? -30, c.xmax, topOfModel(), 70);
   if (!using3D() && v2.w > 420) {
-    const pad = v2.w > 700 ? 100 : 24;
+    const pad = v2.w > 700 ? 100 : 36, left = other ? 0 : 250;
     // Leave the left-hand side to the legend (where PLAXIS Output has it), so it never covers the model.
-    const r = is3D() ? planeRect() : [c.xmin, c.ymin ?? -30, c.xmax, Math.max(c.ymax ?? 0, ...((pack.model.boreholes || []).map((b) => b.top ?? 0)))];
-    const wm = Math.max(r[2] - r[0], 1e-6), hm = Math.max(r[3] - r[1], 1e-6), room = v2.w - 250;
+    const r = is3D() ? planeRect() : [c.xmin, c.ymin ?? -30, c.xmax, topOfModel()];
+    const wm = Math.max(r[2] - r[0], 1e-6), hm = Math.max(r[3] - r[1], 1e-6), room = v2.w - left;
     v2.s = Math.min(v2.s, (room - pad) / wm);
-    v2.ox = 250 + pad / 2 + (room - pad - wm * v2.s) / 2 - r[0] * v2.s;
+    v2.ox = left + pad / 2 + (room - pad - wm * v2.s) / 2 - r[0] * v2.s;
     v2.oy = (v2.h + hm * v2.s) / 2 + r[1] * v2.s;
   }
   fitted = true; draw();
@@ -217,10 +266,28 @@ function planeRect() { const c = pack.model.contour, z0 = c.zmin ?? -30; return 
 function draw() {
   if (!pack) { v2.size(); v2.ctx.fillStyle = PP.css("--canvas"); v2.ctx.fillRect(0, 0, v2.w, v2.h); return; }
   if (using3D()) return draw3D();
+  v2.half = !!other;
   v2.size();
+  if (!fitted) { fit(); return; }
+  if (!other) return drawView();
+  const ctx = v2.ctx, w = v2.w;
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, w, v2.h); ctx.clip(); drawView(); ctx.restore();
+  ctx.save(); ctx.translate(w, 0); ctx.beginPath(); ctx.rect(0, 0, w, v2.h); ctx.clip();
+  onRight(() => { if (available(phase(), typeOf(ui.type))) drawView(true); else { ctx.fillStyle = PP.css("--canvas"); ctx.fillRect(0, 0, w, v2.h); msg(ctx, phase().name + " has no " + typeOf(ui.type).label.toLowerCase() + "."); } });
+  ctx.restore();
+  ctx.strokeStyle = PP.css("--border"); ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(w, 0); ctx.lineTo(w, v2.h); ctx.stroke();
+  hud();
+}
+/** Runs something as if the second view were the only one. */
+function onRight(fn) {
+  const was = [pack, ui.phase, cache, ui.autoScale];
+  pack = other.pack; ui.phase = other.phase; cache = other.cache;
+  try { return fn(); } finally { [pack, ui.phase, cache, ui.autoScale] = was; }
+}
+/** One view. Two side by side have the same colour for the same value, so each looks at the other's range. */
+function drawView(right) {
   const ctx = v2.ctx;
   ctx.fillStyle = PP.css("--canvas"); ctx.fillRect(0, 0, v2.w, v2.h);
-  if (!fitted) { fit(); return; }
   const p = phase(), t = typeOf(ui.type);
   if (!usable(p)) { msg(ctx, p && p.skipped ? p.name + ": " + p.skipped : "No results for this phase."); return; }
   const plane = is3D();
@@ -243,7 +310,9 @@ function draw() {
     const SX = src === nm ? PX : (k) => v2.X(src.xs[k]), SY = src === nm ? PY : (k) => v2.Y(src.ys[k]);
     let mn = Infinity, mx = -Infinity;
     for (let k = 0; k < src.xs.length; k++) { const v = V(k); if (v == null) continue; mn = Math.min(mn, v); mx = Math.max(mx, v); }
-    const lv = PP.levels(mn, mx, 13), cols = PP.bandColours(lv.length - 1);
+    const mine = { mn, mx }, far = right ? drawView.left : other && !is3D() ? onRight(() => { const v = usable(phase()) && values(phase(), t); return v ? extremes(v) : null; }) : null;
+    if (!right) drawView.left = mine;
+    const lv = far ? PP.levels(Math.min(mn, far.mn), Math.max(mx, far.mx), 13) : PP.levels(mn, mx, 13), cols = PP.bandColours(lv.length - 1);
     if (ui.shading) shade(ctx, src, V, SX, SY, lv, cols);
     if (ui.contours) contour(ctx, src, V, SX, SY, lv);
     legend = { title: t.label, unit: t.unit, lv, cols, mn, mx };
@@ -265,6 +334,7 @@ function draw() {
   outline(ctx, p, false);
   structures(ctx, p, t);
   if (t.at === "plate") legend = plateLegend(p, t) || legend;
+  if (t.at === "env") { const who = envelope(t.field).who; legend = who.length ? { title: t.label.replace(", all phases", ""), unit: t.unit, over: "All phases that ended OK", rows: who.flatMap((w) => [[w.name + " max", w.mx], ["   in " + w.mxIn, null], [w.name + " min", w.mn], ["   in " + w.mnIn, null]]) } : { title: t.label, note: "No forces in this file" }; }
   if (t.at === "anchor") legend = { title: "Anchor forces", unit: "kN", rows: (p.anchors || []).map((a) => [anchorName(a), a.F]) };
   if (ui.section) sectionLine(ctx);
   if (ui.curve) { const [x, y] = ui.curve.at; ctx.fillStyle = PP.css("--sel"); ctx.beginPath(); ctx.arc(v2.X(x), v2.Y(y), 6, 0, 7); ctx.fill(); ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.stroke(); }
@@ -272,17 +342,23 @@ function draw() {
   if (legend) drawLegend(ctx, legend);
   v2.upLabel = is3D() ? (ui.plane.axis === "z" ? "y" : "z") : "y";
   v2.axes(PP.css("--canvas-text"));
-  hud();
+  if (!other) hud();
 }
 function msg(ctx, text) { ctx.fillStyle = PP.css("--muted"); ctx.font = "14px Segoe UI"; ctx.textAlign = "center"; ctx.fillText(text, v2.w / 2, v2.h / 2); ctx.textAlign = "left"; }
 
+function phaseMaterial(id, mp) {
+  const seen = new Set(), phases = pack.model.phases || [];
+  for (let q = mp; q && !seen.has(q.id); q = phases.find((r) => r.id === q.parent)) { seen.add(q.id); if (q.materials && q.materials[id]) return q.materials[id]; }
+  return null;
+}
 function drawSoilBase(ctx, p, nm, PX, PY, t) {
   // Soil colours per layer (from the first borehole) under a light veil, so the result reads first.
   const hs = [...(pack.model.boreholes || [])].sort((a, b) => a.x - b.x), mats = pack.model.materials || [];
   const first = hs[0];
   const veil = PP.isDark() ? "#2b2f36" : "#ffffff";
-  const strength = t.at === "mesh" || t.at === "sp-plastic" || t.at === "sp-dir" || t.at === "plate" || t.at === "anchor" || !ui.shading ? 0.55 : 0.0;
+  const strength = t.at === "mesh" || t.at === "sp-plastic" || t.at === "sp-dir" || t.at === "plate" || t.at === "anchor" || t.at === "env" || !ui.shading ? 0.55 : 0.0;
   if (!strength) return;
+  const mp = modelPhase(p), own = is3D() ? [] : placed(p).map((s) => ({ points: s.points, m: mats.find((q) => q.id === (phaseMaterial(s.id, mp) || s.material)) })).filter((s) => s.m);
   for (let k = 0; k < nm.tri.length; k += 3) {
     const a = nm.tri[k], b = nm.tri[k + 1], c = nm.tri[k + 2];
     const cy = (nm.ys[a] + nm.ys[b] + nm.ys[c]) / 3, cx = (nm.xs[a] + nm.xs[b] + nm.xs[c]) / 3;
@@ -291,6 +367,7 @@ function drawSoilBase(ctx, p, nm, PX, PY, t) {
       let lvl = first.top ?? 0;
       for (const l of first.layers) { if (cy <= lvl && cy >= l.bottom - 1e-9) { const m = mats.find((q) => q.id === l.material); if (m) colour = m.colour; break; } lvl = l.bottom; }
     } else if (first) { const z = ui.plane.axis === "z" ? ui.plane.at : cy; let lvl = first.top ?? 0; for (const l of first.layers) { if (z <= lvl && z >= l.bottom) { const m = mats.find((q) => q.id === l.material); if (m) colour = m.colour; break; } lvl = l.bottom; } }
+    for (const s of own) if (PP.inside(s.points, cx, cy)) colour = s.m.colour || colour;
     ctx.fillStyle = PP.mix(colour, veil, strength);
     ctx.beginPath(); ctx.moveTo(PX(a), PY(a)); ctx.lineTo(PX(b), PY(b)); ctx.lineTo(PX(c), PY(c)); ctx.closePath(); ctx.fill(); ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 0.6; ctx.stroke();
   }
@@ -339,7 +416,17 @@ function outline(ctx, p, faint) {
   ctx.save(); ctx.strokeStyle = faint ? (PP.isDark() ? "rgba(255,255,255,.35)" : "rgba(15,23,42,.35)") : (PP.isDark() ? "#e2e8f0" : "#0f172a"); ctx.lineWidth = faint ? 1 : 1.4; ctx.setLineDash(faint ? [5, 4] : []);
   const xs = [c.xmin, ...((pack.model.boreholes || []).map((b) => b.x).filter((x) => x > c.xmin && x < c.xmax).sort((a, b) => a - b)), c.xmax];
   ctx.beginPath(); ctx.moveTo(v2.X(c.xmin), v2.Y(c.ymin)); ctx.lineTo(v2.X(c.xmax), v2.Y(c.ymin)); for (const x of xs.slice().reverse()) ctx.lineTo(v2.X(x), v2.Y(ground(x))); ctx.closePath(); ctx.stroke();
+  if (!faint) for (const h of placed(p)) { ctx.lineWidth = 0.9; ctx.beginPath(); h.points.forEach((q, i) => i ? ctx.lineTo(v2.X(q[0]), v2.Y(q[1])) : ctx.moveTo(v2.X(q[0]), v2.Y(q[1]))); ctx.closePath(); ctx.stroke(); }
   for (const h of holes) { ctx.beginPath(); h.points.forEach((q, i) => i ? ctx.lineTo(v2.X(q[0]), v2.Y(q[1])) : ctx.moveTo(v2.X(q[0]), v2.Y(q[1]))); ctx.closePath(); ctx.fillStyle = PP.css("--canvas"); if (!faint) { ctx.fill(); } }
+  if (!faint && holes.length) {
+    // The edge between soil and no soil, not the lines between two things dug out.
+    const keep = keepFn(p); ctx.lineWidth = 1.4; ctx.beginPath();
+    for (const { points: q } of holes) for (let i = 0; i < q.length; i++) {
+      const a = q[i], b = q[(i + 1) % q.length], L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, nx = (b[1] - a[1]) / L * 0.02, ny = -(b[0] - a[0]) / L * 0.02;
+      if (keep(mx + nx, my + ny) !== keep(mx - nx, my - ny)) { ctx.moveTo(v2.X(a[0]), v2.Y(a[1])); ctx.lineTo(v2.X(b[0]), v2.Y(b[1])); }
+    }
+    ctx.stroke();
+  }
   ctx.restore();
 }
 function mark(ctx, x, y, lab) {
@@ -387,21 +474,24 @@ function structures(ctx, p, t) {
   if (is3D()) return;
   const mp = modelPhase(p);
   for (const s of pack.model.structures || []) {
-    if (s.type === "polygon" || s.type === "lineload" || s.type === "pointload") continue;
+    if (["polygon", "lineload", "pointload", "hinge"].includes(s.type)) continue;
     if (mp && !activeIn(s.id, mp.id)) continue;
-    const P = s.points.map((q) => [v2.X(q[0]), v2.Y(q[1])]);
+    const P = (s.type === "tunnel" ? [...ring(s), ring(s)[0]] : s.points).map((q) => [v2.X(q[0]), v2.Y(q[1])]);
     ctx.save(); ctx.lineCap = "round";
-    ctx.strokeStyle = s.type === "plate" ? "#1e3a8a" : s.type === "anchor" ? "#7c3aed" : s.type === "geogrid" ? "#b7791f" : "#0f766e";
-    ctx.lineWidth = s.type === "plate" ? 3.5 : 2; ctx.setLineDash(s.type === "anchor" ? [7, 4] : []);
+    ctx.strokeStyle = ["drain", "well", "linedisp"].includes(s.type) ? "#0284c7" : s.type === "plate" || s.type === "tunnel" ? "#1e3a8a" : s.type === "anchor" ? "#7c3aed" : s.type === "geogrid" ? "#b7791f" : "#0f766e";
+    ctx.lineWidth = s.type === "plate" || s.type === "tunnel" ? 3.5 : 2; ctx.setLineDash(s.type === "anchor" ? [7, 4] : s.type === "drain" ? [2, 4] : []);
+    if (s.type === "fixedanchor") { const a = (s.angle || 0) * Math.PI / 180; ctx.strokeStyle = "#7c3aed"; ctx.setLineDash([6, 4]); P.push([P[0][0] + Math.cos(a) * 28, P[0][1] - Math.sin(a) * 28]); }
     ctx.beginPath(); P.forEach((q, i) => i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1])); ctx.stroke();
     ctx.restore();
   }
   if (t.at === "anchor" || t.at === "plate" || ui.labels) for (const a of p.anchors || []) {
     const s = (pack.model.structures || []).find((q) => q.id === a.struct); if (!s) continue;
-    const m = [(s.points[0][0] + s.points[1][0]) / 2, (s.points[0][1] + s.points[1][1]) / 2];
+    const end = s.points[1] || s.points[0], m = [(s.points[0][0] + end[0]) / 2, (s.points[0][1] + end[1]) / 2];
     if (t.at === "anchor") pill(ctx, `${s.name}: ${fmt(a.F, 4)} kN`, v2.X(m[0]) + 10, v2.Y(m[1]) - 10, "#7c3aed");
   }
-  if (t.at === "plate") for (const pl of p.plates || []) plateDiagram(ctx, pl, t.field);
+  if (t.at === "plate") diagrams(ctx, (p.plates || []).filter((pl) => pl[t.field]).map((pl) => ({ ...pl, lines: [pl[t.field]] })));
+  if (t.at === "env" && t.field !== "F") diagrams(ctx, envelope(t.field).parts.map((q) => ({ ...q, lines: [q.max, q.min] })));
+  if (t.at === "env" && t.field === "F") for (const w of envelope("F").who) { const s = (pack.model.structures || []).find((q) => q.name === w.name); if (s) { const e = s.points[1] || s.points[0]; pill(ctx, `${w.name}: ${fmt(w.mn, 4)} to ${fmt(w.mx, 4)} kN`, v2.X((s.points[0][0] + e[0]) / 2) + 10, v2.Y((s.points[0][1] + e[1]) / 2) - 10, "#7c3aed"); } }
   // Loads, as arrows on the top
   for (const s of pack.model.structures || []) {
     if (s.type !== "lineload" || (mp && !activeIn(s.id, mp.id))) continue;
@@ -417,31 +507,44 @@ function pill(ctx, text, x, y, colour) {
   ctx.beginPath(); ctx.roundRect(x, y - 10, w + 12, 20, 6); ctx.fill(); ctx.stroke();
   ctx.fillStyle = colour; ctx.textBaseline = "middle"; ctx.fillText(text, x + 6, y); ctx.textBaseline = "alphabetic";
 }
-function plateDiagram(ctx, pl, field) {
-  const v = pl[field]; if (!v) return;
-  const n = pl.x.length;
-  let mx = 0; for (const q of v) mx = Math.max(mx, Math.abs(q || 0));
-  const L = 70 / (mx || 1);
-  const dx = pl.x[n - 1] - pl.x[0], dy = pl.y[n - 1] - pl.y[0], len = Math.hypot(dx, dy) || 1, nx = dy / len, ny = -dx / len;
-  ctx.save();
-  ctx.beginPath(); ctx.moveTo(v2.X(pl.x[0]), v2.Y(pl.y[0]));
-  for (let i = 0; i < n; i++) ctx.lineTo(v2.X(pl.x[i]) + nx * v[i] * L, v2.Y(pl.y[i]) - ny * v[i] * L);
-  ctx.lineTo(v2.X(pl.x[n - 1]), v2.Y(pl.y[n - 1])); ctx.closePath();
-  ctx.fillStyle = "rgba(37,99,235,.22)"; ctx.fill(); ctx.strokeStyle = "#1d4ed8"; ctx.lineWidth = 1.6; ctx.stroke();
-  const e = extremes(v);
-  for (const [i, lab] of [[e.imx, "max"], [e.imn, "min"]]) if (i >= 0 && Math.abs(v[i]) > 1e-9) {
-    const x = v2.X(pl.x[i]) + nx * v[i] * L, y = v2.Y(pl.y[i]) - ny * v[i] * L;
-    ctx.fillStyle = "#1d4ed8"; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 7); ctx.fill();
-    pill(ctx, `${lab} ${fmt(v[i], 4)}`, x + (nx >= 0 ? 8 : -90), y, "#1d4ed8");
+/** Force diagrams on the plates. The parts Plaxis cut one plate into share a scale and one pair of max and min labels. */
+function diagrams(ctx, parts) {
+  const groups = new Map();
+  for (const pl of parts) { const k = pl.struct || pl.name; groups.set(k, [...(groups.get(k) || []), pl]); }
+  for (const list of groups.values()) {
+    let mx = 0; for (const pl of list) for (const v of pl.lines) for (const q of v) mx = Math.max(mx, Math.abs(q || 0));
+    const L = 70 / (mx || 1), best = { max: null, min: null };
+    for (const pl of list) {
+      const n = pl.x.length, dx = pl.x[n - 1] - pl.x[0], dy = pl.y[n - 1] - pl.y[0], len = Math.hypot(dx, dy) || 1, nx = dy / len, ny = -dx / len;
+      const at = (v, i) => [v2.X(pl.x[i]) + nx * (v[i] || 0) * L, v2.Y(pl.y[i]) - ny * (v[i] || 0) * L];
+      ctx.save();
+      pl.lines.forEach((v, li) => {
+        ctx.beginPath(); ctx.moveTo(v2.X(pl.x[0]), v2.Y(pl.y[0])); for (let i = 0; i < n; i++) ctx.lineTo(...at(v, i)); ctx.lineTo(v2.X(pl.x[n - 1]), v2.Y(pl.y[n - 1])); ctx.closePath();
+        ctx.fillStyle = li ? "rgba(217,119,6,.18)" : "rgba(37,99,235,.22)"; ctx.fill(); ctx.strokeStyle = li ? "#b45309" : "#1d4ed8"; ctx.lineWidth = 1.6; ctx.stroke();
+        v.forEach((q, i) => { if (q == null) return; if (!best.max || q > best.max.v) best.max = { v: q, p: at(v, i), nx }; if (!best.min || q < best.min.v) best.min = { v: q, p: at(v, i), nx }; });
+      });
+      ctx.restore();
+    }
+    for (const [lab, b] of Object.entries(best)) if (b && Math.abs(b.v) > 1e-9) { ctx.fillStyle = "#1d4ed8"; ctx.beginPath(); ctx.arc(b.p[0], b.p[1], 3.5, 0, 7); ctx.fill(); pill(ctx, `${lab} ${fmt(b.v, 4)}`, b.p[0] + (b.nx >= 0 ? 8 : -90), b.p[1], "#1d4ed8"); }
   }
-  ctx.restore();
 }
 function plateLegend(p, t) {
-  const rows = [];
-  for (const pl of p.plates || []) { const v = pl[t.field]; if (!v) continue; const e = extremes(v); const s = (pack.model.structures || []).find((q) => q.id === pl.struct); rows.push([(s ? s.name : pl.name) + " max", e.mx], [(s ? s.name : pl.name) + " min", e.mn]); }
+  const by = new Map();
+  for (const pl of p.plates || []) { const v = pl[t.field]; if (!v) continue; const e = extremes(v), k = memberName(pl), w = by.get(k) || { mx: -Infinity, mn: Infinity }; by.set(k, { mx: Math.max(w.mx, e.mx), mn: Math.min(w.mn, e.mn) }); }
+  const rows = [...by].flatMap(([k, e]) => [[k + " max", e.mx], [k + " min", e.mn]]);
   return rows.length ? { title: t.label, unit: t.unit, rows } : { title: t.label, note: "No plate in this phase" };
 }
+/** With two views there is no room for the whole legend: a bar of colours along the bottom, the same in both. */
+function drawBar(ctx, L) {
+  if (!L.lv) return;
+  const x = 60, w = v2.w - 80, y = v2.h - 34, n = L.cols.length;
+  ctx.save(); L.cols.forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(x + w * i / n, y, w / n + 0.5, 10); });
+  ctx.font = "11px Segoe UI"; ctx.fillStyle = PP.css("--text"); ctx.textBaseline = "alphabetic";
+  ctx.fillText(fmt(L.lv[0], 3), x, y + 23); ctx.textAlign = "right"; ctx.fillText(fmt(L.lv[n], 3) + (L.unit ? " " + L.unit : ""), x + w, y + 23);
+  ctx.textAlign = "center"; ctx.font = "600 12px Segoe UI"; ctx.fillText(L.big != null ? "Extreme " + fmt(L.big * 1000, 2) + " mm" : fmt(L.mn, 3) + " to " + fmt(L.mx, 3) + " " + (L.unit || ""), x + w / 2, y - 7); ctx.restore();
+}
 function drawLegend(ctx, L) {
+  if (other) return drawBar(ctx, L);
   // On the left of the plot, as PLAXIS Output has it, and under the title however many lines that takes.
   const w = 214, x = 14, y = Math.max(48, $("#hud").offsetTop + $("#hud").offsetHeight + 8);
   let h = 54 + (L.lv ? (L.lv.length) * 15 : 0) + (L.rows ? L.rows.length * 17 : 0) + (L.big != null ? 18 : 0) + (L.count != null ? 18 : 0) + (L.note ? 18 : 0) + (L.lv ? 34 : 0);
@@ -451,7 +554,7 @@ function drawLegend(ctx, L) {
   ctx.fillStyle = PP.css("--text"); ctx.font = "600 12px Segoe UI"; ctx.fillText(L.title, x + 12, y + 20);
   ctx.font = "11px Segoe UI"; ctx.fillStyle = PP.css("--muted");
   let yy = y + 36;
-  { let pn = (phase().name || "") + (L.unit ? "  ·  " + L.unit : ""); while (ctx.measureText(pn).width > w - 24 && pn.length > 4) pn = pn.slice(0, -2); ctx.fillText(pn, x + 12, yy); } yy += 10;
+  { const un = L.unit ? "  ·  " + L.unit : ""; let pn = L.over || phase().name || ""; while (ctx.measureText(pn + un).width > w - 24 && pn.length > 4) pn = pn.slice(0, -2); ctx.fillText(L.over && L.over.includes(L.unit || "~") ? pn : pn + un, x + 12, yy); } yy += 10;
   if (L.lv) {
     for (let i = L.lv.length - 1; i >= 0; i--) {
       if (i < L.lv.length - 1) { ctx.fillStyle = L.cols[i]; ctx.fillRect(x + 12, yy + 3, 16, 15); }
@@ -463,7 +566,7 @@ function drawLegend(ctx, L) {
     ctx.fillText("Maximum " + fmt(L.mx, 4) + (L.at && L.at.mx ? `  (${fmt(L.at.mx[0], 2)}, ${fmt(L.at.mx[1], 2)})` : ""), x + 12, yy); yy += 15;
     ctx.fillText("Minimum " + fmt(L.mn, 4) + (L.at && L.at.mn ? `  (${fmt(L.at.mn[0], 2)}, ${fmt(L.at.mn[1], 2)})` : ""), x + 12, yy); yy += 6;
   }
-  if (L.rows) { yy += 6; for (const [k, v] of L.rows) { ctx.fillStyle = PP.css("--muted"); ctx.fillText(k, x + 12, yy + 8); ctx.fillStyle = PP.css("--text"); ctx.textAlign = "right"; ctx.fillText(fmt(v, 4), x + w - 12, yy + 8); ctx.textAlign = "left"; yy += 17; } }
+  if (L.rows) { yy += 6; for (const [k, v] of L.rows) { ctx.fillStyle = PP.css("--muted"); { let q = k; const room = v == null ? w - 24 : w - 90; while (ctx.measureText(q).width > room && q.length > 4) q = q.slice(0, -2); ctx.fillText(q, x + 12, yy + 8); } ctx.fillStyle = PP.css("--text"); ctx.textAlign = "right"; if (v != null) ctx.fillText(fmt(v, 4), x + w - 12, yy + 8); ctx.textAlign = "left"; yy += 17; } }
   if (L.big != null) { yy += 12; ctx.fillStyle = PP.css("--text"); ctx.font = "600 11.5px Segoe UI"; ctx.fillText("Extreme " + fmt(L.big * 1000, 4) + " mm", x + 12, yy); yy += 6; ctx.font = "11px Segoe UI"; }
   if (L.count != null) { yy += 12; ctx.fillStyle = PP.css("--text"); ctx.fillText(L.count + " plastic stress points", x + 12, yy); }
   if (L.note) { yy += 14; ctx.fillStyle = PP.css("--muted"); ctx.fillText(L.note, x + 12, yy); }
@@ -550,8 +653,16 @@ function surfaceOf(p) {
 function planeQuad() { const c = pack.model.contour, z0 = c.zmin ?? -30, a = ui.plane.at; return ui.plane.axis === "x" ? [[a, c.ymin, 0], [a, c.ymax, 0], [a, c.ymax, z0], [a, c.ymin, z0]] : ui.plane.axis === "y" ? [[c.xmin, a, 0], [c.xmax, a, 0], [c.xmax, a, z0], [c.xmin, a, z0]] : [[c.xmin, c.ymin, a], [c.xmax, c.ymin, a], [c.xmax, c.ymax, a], [c.xmin, c.ymax, a]]; }
 
 function hud() {
-  const h = $("#hud"); h.innerHTML = "";
+  const h = $("#hud"); h.innerHTML = ""; h.style.right = h.style.flexWrap = "";
   const p = phase(), t = typeOf(ui.type);
+  if (other) {
+    h.style.right = "12px"; h.style.flexWrap = "wrap";
+    const chip = (right) => el("span.chip", { style: { position: "absolute", top: 0, left: right ? "calc(50% + 2px)" : 0, maxWidth: "calc(50% - 16px)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, el("b", phase().name), right && other.name ? "  ·  " + other.name : "");
+    h.append(chip(false), onRight(() => chip(true)), el("span", { style: { flexBasis: "100%", height: "26px" } }));
+    if (pack.sample || other.pack.sample) h.append(el("span.chip", { style: { color: "var(--warn)", fontWeight: 600 } }, "Sample results, not from Plaxis"));
+    const bad = [phase(), other.pack.phases[other.phase]].filter(notOk); for (const q of bad) h.append(el("span.chip", { style: { color: "var(--danger)", fontWeight: 600 } }, q.name + ": " + notOkText(q)));
+    return;
+  }
   h.append(el("span.chip", el("b", p.name), "  ·  " + t.label + (is3D() && ui.view3d === "section" ? `  ·  section ${ui.plane.axis} = ${fmt(ui.plane.at, 2)} m` : "")));
   if (pack.sample) h.append(el("span.chip", { style: { color: "var(--warn)", fontWeight: 600 } }, "Sample results, made up for the demo: not from Plaxis"));
   if (notOk(p)) h.append(el("span.chip", { style: { color: "var(--danger)", fontWeight: 600 } }, notOkText(p)));
@@ -578,14 +689,14 @@ function probeAt(x, y) {
 }
 cv.addEventListener("mousemove", (e) => {
   if (!pack || using3D()) return;
-  const r = cv.getBoundingClientRect(), [x, y] = v2.toWorld(e.clientX - r.left, e.clientY - r.top);
-  ui.mouse = [x, y]; ui.probe = { x, y, v: probeAt(x, y) };
+  const r = cv.getBoundingClientRect(), [x, y] = v2.toWorld(v2.local(e.clientX - r.left), e.clientY - r.top);
+  ui.mouse = [x, y]; ui.probe = { x, y, v: probeAt(x, y), v2: other ? onRight(() => probeAt(x, y)) : null };
   renderRight(); status();
   if (ui.tool === "section" && ui.sectionPts.length === 1) draw();
 });
 cv.addEventListener("click", (e) => {
   if (!pack || using3D() || (v2.drag && v2.drag.moved)) return;
-  const r = cv.getBoundingClientRect(), [x, y] = v2.toWorld(e.clientX - r.left, e.clientY - r.top);
+  const r = cv.getBoundingClientRect(), [x, y] = v2.toWorld(v2.local(e.clientX - r.left), e.clientY - r.top);
   if (ui.tool === "section") {
     ui.sectionPts.push([x, y]);
     if (ui.sectionPts.length === 2) { ui.section = ui.sectionPts.slice(); ui.sectionPts = []; ui.tool = null; $("#hint").textContent = ""; renderSide(); showSection(); }
@@ -621,7 +732,9 @@ function showSection() {
   sectionWin.win.querySelector("header").firstChild.textContent = "Cross section A–A*  ·  " + typeOf(key).label;
   sectionWin.body.innerHTML = ""; const c = el("canvas"); sectionWin.body.append(c);
   const s = sample(phase(), key, ui.section[0], ui.section[1]);
-  requestAnimationFrame(() => PP.chart(c, [{ name: typeOf(key).label, ...s, color: "#2563eb" }], { xlabel: "Distance along A–A* [m]", ylabel: typeOf(key).label + (typeOf(key).unit ? " [" + typeOf(key).unit + "]" : ""), zero: true }));
+  const lines = [{ name: other ? phase().name : typeOf(key).label, ...s, color: "#2563eb" }];
+  if (other) onRight(() => { if (usable(phase()) && values(phase(), typeOf(key))) lines.push({ name: phase().name + (other.name ? " · " + other.name : ""), ...sample(phase(), key, ui.section[0], ui.section[1]), color: "#d97706" }); });
+  requestAnimationFrame(() => PP.chart(c, lines, { xlabel: "Distance along A–A* [m]", ylabel: typeOf(key).label + (typeOf(key).unit ? " [" + typeOf(key).unit + "]" : ""), zero: true }));
 }
 function showCurve() {
   if (!ui.curve) return;
@@ -643,11 +756,11 @@ function showCurve() {
 
 function tables() {
   const p = phase(), t = typeOf(ui.type);
-  let tab = t.at === "plate" ? "plates" : t.at === "anchor" ? "anchors" : t.at === "sp" ? "sp" : "nodes";
+  let tab = t.at === "plate" ? "plates" : t.at === "anchor" ? "anchors" : t.at === "sp" ? "sp" : t.at === "env" ? "env" : "nodes";
   const body = el("div");
   const fill = () => {
     body.innerHTML = "";
-    const tabs = el("div.seg", { style: { marginBottom: "10px" } }, ...[["nodes", "Nodes"], ["sp", "Stress points"], ["plates", "Plates"], ["anchors", "Anchors"], ["phases", "Phases"]].map(([k, l]) => el("button" + (tab === k ? ".on" : ""), { onclick: () => { tab = k; fill(); } }, l)));
+    const tabs = el("div.seg", { style: { marginBottom: "10px" } }, ...[["nodes", "Nodes"], ["sp", "Stress points"], ["plates", "Plates"], ["anchors", "Anchors"], ["env", "Largest and smallest"], ["phases", "Phases"]].map(([k, l]) => el("button" + (tab === k ? ".on" : ""), { onclick: () => { tab = k; fill(); } }, l)));
     body.append(tabs);
     const rows = tableRows(p, tab);
     const head = rows[0], data = rows.slice(1);
@@ -665,15 +778,96 @@ function tableRows(p, tab) {
   const d3 = is3D();
   if (tab === "nodes") { const keys = Object.keys(p.node); const head = ["Node", "X", "Y", ...(d3 ? ["Z"] : []), ...keys]; return [head, ...p.nodes.x.map((x, i) => [i + 1, x, p.nodes.y[i], ...(d3 ? [p.nodes.z[i]] : []), ...keys.map((k) => p.node[k][i])])]; }
   if (tab === "sp") { if (!p.sp) return [["No stress points in this file"]]; const keys = Object.keys(p.sp).filter((k) => !["x", "y", "z"].includes(k)); return [["Point", "X", "Y", ...keys], ...p.sp.x.map((x, i) => [i + 1, x, p.sp.y[i], ...keys.map((k) => p.sp[k][i])])]; }
-  if (tab === "plates") { const out = [["Plate", "X", "Y", "N", "Q", "M", "ux"]]; for (const pl of p.plates || []) for (let i = 0; i < pl.x.length; i++) out.push([pl.name, pl.x[i], pl.y[i], (pl.N || [])[i], (pl.Q || [])[i], (pl.M || [])[i], (pl.Ux || [])[i]]); return out; }
+  if (tab === "plates") { const out = [["Plate", "X", "Y", "N", "Q", "M", "ux"]]; for (const pl of p.plates || []) for (let i = 0; i < pl.x.length; i++) out.push([memberName(pl), pl.x[i], pl.y[i], (pl.N || [])[i], (pl.Q || [])[i], (pl.M || [])[i], (pl.Ux || [])[i]]); return out; }
+  if (tab === "env") return [["Structure", "Force", "Largest", "In phase", "Smallest", "In phase"], ...["M", "Q", "N", "F"].flatMap((f) => envelope(f).who.map((w) => [w.name, f, w.mx, w.mxIn, w.mn, w.mnIn]))];
   if (tab === "anchors") return [["Anchor", "Kind", "Force [kN]"], ...(p.anchors || []).map((a) => [anchorName(a), a.kind, a.F])];
   return [["Phase", "Calculation", "Ended", "ΣMstage", "ΣMsf", "|u| max [m]"], ...pack.phases.map((q) => [q.name, q.calc || "", q.ended || (q.skipped ? "not read" : ""), q.SumMstage ?? "", q.SumMsf ?? "", usable(q) ? maxDisp(q) : ""])];
 }
 function exportPicture() {
   draw();
   // The warning goes into the picture too: a picture is what reaches a report.
+  stamp();
+  cv.toBlob((b) => PP.download(`${pack.title} - ${phase().name}${other ? " and " + other.pack.phases[other.phase].name : ""} - ${typeOf(ui.type).label}.png`.replace(/[\\/:*?"<>|]+/g, "-"), b), "image/png");
+}
+function stamp() {
+  if (other) { const c = v2.ctx; c.font = "600 13px Segoe UI"; c.fillStyle = PP.css("--text"); c.fillText(phase().name, 14, 24); c.fillText(other.pack.phases[other.phase].name + (other.name ? "  ·  " + other.name : ""), v2.w + 14, 24); }
+  if ((pack.sample || (other && other.pack.sample)) && !using3D()) { const c = v2.ctx; c.save(); c.font = "600 12px Segoe UI"; c.textAlign = "right"; c.fillStyle = PP.css("--warn"); c.fillText("Sample results, not from Plaxis", (other ? 2 : 1) * v2.w - 14, 24); c.restore(); }
   if (notOk(phase()) && !using3D()) { const c = v2.ctx; c.font = "600 13px Segoe UI"; c.fillStyle = PP.css("--danger"); c.fillText(notOkText(phase()), 12, v2.h - 12); }
-  cv.toBlob((b) => PP.download(`${pack.title} - ${phase().name} - ${typeOf(ui.type).label}.png`.replace(/[\\/:*?"<>|]+/g, "-"), b), "image/png");
+}
+
+// ---- Side by side -------------------------------------------------------------------------------------------------
+function sideBySide(phaseIndex, second) {
+  if (is3D()) ui.view3d = "section";
+  other = second || { pack, name: "", phase: phaseIndex, cache };
+  fitted = false; renderAll(); if (ui.section) showSection();
+}
+function closeSide() { other = null; v2.half = false; fitted = false; renderAll(); }
+function compareDialog() {
+  let pick = null; const usableAt = pack.phases.map((p, i) => i).filter((i) => usable(pack.phases[i]) && i !== ui.phase);
+  const s = el("select.field"); for (const i of usableAt) s.append(el("option", { value: i, selected: i === Math.max(...usableAt.filter((q) => q < ui.phase), usableAt[0] ?? 0) }, pack.phases[i].name));
+  const body = el("div", el("div.note", icon("compare"), el("div", "Two views with one zoom and one colour scale, so the same colour is the same value in both.")),
+    el("div.form-grid", el("label", "Left"), el("b", phase().name), el("label", "Right: another phase"), usableAt.length ? s : el("span", "There is no other phase with results.")));
+  PP.dialog({ title: "Side by side", size: "sm", body, buttons: [{ label: "Another results file…", run: async () => {
+    const f = await PP.pickFile(".ppr"); if (!f) return false;
+    let p; try { p = await PP.readPack(await f.arrayBuffer()); if (p.format !== "ppr") throw 0; } catch (e) { PP.toast("This is not a Plaxis ProMax results file (.ppr)."); return false; }
+    if (p.product !== pack.product) { PP.toast("One file is 2D and the other 3D: they can't be put side by side."); return false; }
+    // The same phase there when it has one of that name, else its last with results.
+    let at = p.phases.findIndex((q) => q.name === phase().name && usable(q)); if (at < 0) at = p.phases.map(usable).lastIndexOf(true); if (at < 0) { PP.toast("That file has no results."); return false; }
+    sideBySide(0, { pack: p, name: f.name.replace(/\.ppr$/i, ""), phase: at, cache: new Map() });
+  } }, { label: "Cancel" }, { label: "Show", primary: true, run: () => { if (!usableAt.length) return false; sideBySide(+s.value); } }] });
+}
+/** The main figures of both views, and what changed. */
+function compareRows() {
+  const of = () => { const p = phase(), o = [["|u| max [mm]", maxDisp(p) * 1000]]; if (p.SumMsf != null && p.calc === "Safety") o.push(["Factor of safety", p.SumMsf]);
+    const big = (rows, f) => { let m = null; for (const r of rows || []) for (const v of [].concat(r[f] ?? [])) if (v != null && (m == null || Math.abs(v) > m)) m = Math.abs(v); return m; };
+    for (const f of ["M", "Q", "N"]) { const v = big(p.plates, f); if (v != null) o.push(["Plates |" + f + "| max", v]); } const a = big(p.anchors, "F"); if (a != null) o.push(["|Anchor force| max [kN]", a]); return o; };
+  const a = of(), b = new Map(onRight(of));
+  return a.map(([k, v]) => [k, v, b.get(k)]);
+}
+
+// ---- Report --------------------------------------------------------------------------------------------------------
+async function reportDialog() {
+  if (!API) { PP.toast("The report is written by Plaxis ProMax: open the results from its Viewer."); return; }
+  const work = pack.phases.map((p, i) => i).filter((i) => usable(pack.phases[i]) && pack.phases[i].calc !== "Safety"), last = work[work.length - 1] ?? ui.phase;
+  const o = { format: "docx", title: pack.title || "", by: "", shots: [] };
+  const add = (i, k, on) => { const t = typeOf(k); if (t && available(pack.phases[i], t)) o.shots.push({ i, k, on, name: t.at === "env" ? t.label : pack.phases[i].name + ": " + t.label }); };
+  add(ui.phase, ui.type, true);
+  for (const k of ["Utot", "Ux", is3D() ? "Uz" : "Uy", "deformed", "env:M", "env:Q", "env:N", "anchors", "PActive", "Plastic"]) if (!o.shots.some((q) => q.k === k && (q.i === last || k.startsWith("env")))) add(last, k, ["Utot", "env:M", "env:Q", "anchors"].includes(k));
+  for (const i of work) if (i !== last && !o.shots.some((q) => q.k === "Utot" && q.i === i)) add(i, "Utot", false);
+  const f = (k) => el("input.field", { value: o[k], onchange: (e) => o[k] = e.target.value });
+  const list = el("div", { style: { columns: 2, maxHeight: "38vh", overflow: "auto" } }, ...o.shots.map((q) => el("label", { style: { display: "flex", gap: "6px", padding: "2px 0", breakInside: "avoid" } }, el("input", { type: "checkbox", checked: q.on, onchange: (e) => q.on = e.target.checked }), q.name)));
+  const body = el("div", el("div.note", icon("report"), el("div", "Soils, structures, phases and how each ended, displacements, factors of safety, and the largest and smallest forces over all phases, with the pictures you tick. Every figure is copied from Plaxis's results.")),
+    el("div.form-grid", el("label", "File"), el("select.field", { onchange: (e) => o.format = e.target.value }, el("option", { value: "docx" }, "Word (.docx)"), el("option", { value: "pdf" }, "PDF (.pdf)")), el("label", "Title"), f("title"), el("label", "Prepared by"), f("by")), el("div", { style: { fontWeight: 600, margin: "12px 0 6px" } }, "Pictures"), list);
+  PP.dialog({ title: "Report", size: "md", body, buttons: [{ label: "Cancel" }, { label: "Write the report", primary: true, run: async () => {
+    try {
+      const pictures = await takePictures(o.shots.filter((q) => q.on));
+      const send = { format: o.format, title: o.title, by: o.by, pictures, open: true, results: packKey };
+      if (!packKey) { if (rawFile.byteLength > 45e6) throw new Error("This results file is too large to send from here. Open it from the Modeller, or put it beside its model."); send.data = b64(new Uint8Array(rawFile)); }
+      const r = await fetch(API + "report", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(send) }), j = await r.json();
+      if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+      PP.dialog({ title: "Report written", size: "sm", body: el("div", el("p", "It opens in its own program. It is saved here:"), el("p.mono", { style: { wordBreak: "break-all" } }, j.path)) });
+    } catch (e) { PP.toast(e.message, 7000); return false; }
+  } }] });
+}
+const b64 = (u) => { let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+/** Each picture drawn in the window as the Viewer shows it, in the light look, then everything put back. */
+async function takePictures(shots) {
+  const was = { phase: ui.phase, type: ui.type, other, theme: document.documentElement.dataset.theme, section: ui.section, curve: ui.curve, css: cv.style.cssText }, out = [];
+  try {
+    other = null; v2.half = false; ui.section = null; ui.curve = null; document.documentElement.dataset.theme = "light";
+    // One shape for every picture, wide enough that two fit on a page, whatever the window's.
+    cv.style.cssText = "position:absolute;left:0;top:0;width:1100px;height:560px";
+    for (const q of shots) {
+      ui.phase = q.i; ui.type = q.k; fitted = false; draw(); draw(); stamp();
+      const blob = await new Promise((ok) => cv.toBlob(ok, "image/png"));
+      out.push({ title: q.name, data: b64(new Uint8Array(await blob.arrayBuffer())) });
+    }
+  } finally {
+    ui.phase = was.phase; ui.type = was.type; other = was.other; ui.section = was.section; ui.curve = was.curve; cv.style.cssText = was.css;
+    if (was.theme) document.documentElement.dataset.theme = was.theme; else delete document.documentElement.dataset.theme;
+    fitted = false; renderAll();
+  }
+  return out;
 }
 async function saveWithResults() {
   const raw = JSON.stringify(pack);
@@ -698,7 +892,7 @@ function renderRibbon() {
   // As in PLAXIS Output: the phase and the plot are lists in the toolbar; the tools stand in the side toolbar.
   const tb = (label, ic, run, o = {}) => el("button.tb" + (o.on ? ".on" : "") + (o.wide ? ".wide" : "") + (o.iconOnly ? ".icon-only" : ""), { title: o.title || label, "aria-label": label, onclick: run, disabled: o.disabled }, icon(ic), o.iconOnly ? null : label);
   const group = (label, ...kids) => el("div.group", { title: label }, el("div.row", ...kids), el("div.label", label));
-  r.append(group("File", tb("Open results", "open", openFile, { iconOnly: true }), tb("Export picture", "image", exportPicture, { iconOnly: true }), tb("Share with the results inside", "share", saveWithResults, { iconOnly: true })));
+  r.append(group("File", tb("Open results", "open", openFile, { iconOnly: true }), tb("Export picture", "image", exportPicture, { iconOnly: true }), tb("Report (Word, PDF)", "report", reportDialog, { iconOnly: true }), tb("Share with the results inside", "share", saveWithResults, { iconOnly: true })));
   const sel = el("select#phase-pick", { "aria-label": "Phase", onchange: (e) => setPhase(+e.target.value) });
   pack.phases.forEach((p, i) => { const o = el("option", { value: i }, `${p.name}${p.ended ? "  [" + (p.ended === "OK" ? "ended OK" : p.ended) + "]" : ""}`); if (i === ui.phase) o.selected = true; if (!usable(p)) o.disabled = true; sel.append(o); });
   r.append(el("div.group", el("label.tfield", "Phase", el("button.btn", { onclick: () => setPhase(ui.phase - 1), title: "Previous phase (Page Up)", "aria-label": "Previous phase" }, icon("prev")), sel, el("button.btn", { onclick: () => setPhase(ui.phase + 1), title: "Next phase (Page Down)", "aria-label": "Next phase" }, icon("next")))));
@@ -721,6 +915,8 @@ function renderRibbon() {
     const at = el("input", { type: "number", step: 1, value: ui.plane.at, style: { width: "70px", height: "26px", border: "1px solid var(--border)", borderRadius: "5px", background: "var(--field)", padding: "0 6px" }, onchange: (e) => { ui.plane.at = +e.target.value; draw(); } });
     r.append(group("View", tb("3D", "cube", () => { ui.view3d = "3d"; fitted = false; renderAll(); }, { on: ui.view3d === "3d" }), tb("Section", "section", () => { ui.view3d = "section"; fitted = false; renderAll(); }, { on: ui.view3d === "section" }), el("div.tbs", ax, el("div", at, " m"))));
   }
+  r.append(group("Compare", tb("Side by side", "compare", () => other ? closeSide() : compareDialog(), { on: !!other, title: other ? "Back to one view (Esc)" : "Two phases, or two results files, side by side" })));
+  if (other) { const s2 = el("select", { "aria-label": "Phase on the right", onchange: (e) => { other.phase = +e.target.value; renderAll(); if (ui.section) showSection(); } }); other.pack.phases.forEach((p, i) => s2.append(el("option", { value: i, selected: i === other.phase, disabled: !usable(p) }, p.name))); r.append(el("div.group", el("label.tfield", "Right", s2))); }
   r.append(group("ProMax", tb("ProMax", "promax", togglePmx, { on: pmxOn, iconOnly: true, title: "Show or hide the ProMax panel" })));
   renderSide();
 }
@@ -756,6 +952,11 @@ function renderRight() {
   box.append(el("div.rgrp", "Phase"), el("div.kv", el("span", "Name"), el("span", p.name), el("span", "Calculation"), el("span", p.calc || "–"), el("span", "Ended"), el("span", p.ended || "–"),
     el("span", "ΣMstage"), el("span", fmt(p.SumMstage, 3)), ...(p.SumMsf != null ? [el("span", "ΣMsf (factor of safety)"), el("span", fmt(p.SumMsf, 4))] : []),
     el("span", "|u| max"), el("span", fmt(maxDisp(p) * 1000, 4) + " mm"), el("span", "Nodes"), el("span", usable(p) ? p.nodes.x.length : 0)));
+  if (other) {
+    const kv = el("div.kv", { style: { gridTemplateColumns: "1fr auto auto auto" } }, ...["", "Left", "Right", "Change"].map((h) => el("span", { style: { color: "var(--muted)", textAlign: "right" } }, h)));
+    for (const [k, a, b] of compareRows()) kv.append(el("span", { style: { color: "var(--muted)", textAlign: "left" } }, k), ...[a, b, b == null || !a ? null : (b - a) / Math.abs(a) * 100].map((q, i) => el("span", { style: { textAlign: "right", color: "var(--text)" } }, q == null ? "–" : i === 2 ? (q > 0 ? "+" : "") + fmt(q, 1) + " %" : fmt(q, 2))));
+    box.append(el("div.rgrp", "Side by side"), kv);
+  }
   const v = ui.probe && ui.probe.v;
   box.append(el("div.rgrp", "At the cursor"));
   if (v) {
@@ -765,8 +966,9 @@ function renderRight() {
   } else box.append(el("div.kv", el("span", using3D() ? "Use Section to read values" : "Move over the model"), el("span", "")));
   if ((p.plates || []).length) {
     box.append(el("div.rgrp", "Plates"));
-    for (const pl of p.plates) { const s = (pack.model.structures || []).find((q) => q.id === pl.struct); const kv = el("div.kv"); kv.append(el("span", el("b", s ? s.name : pl.name)), el("span", ""));
-      for (const f of ["M", "Q", "N"]) if (pl[f]) { const e = extremes(pl[f]); kv.append(el("span", f + " max / min"), el("span", fmt(e.mx, 4) + " / " + fmt(e.mn, 4))); } box.append(kv); }
+    const by = new Map(); for (const pl of p.plates) by.set(memberName(pl), [...(by.get(memberName(pl)) || []), pl]);
+    for (const [name, parts] of by) { const kv = el("div.kv", el("span", el("b", name)), el("span", ""));
+      for (const f of ["M", "Q", "N"]) { const all = parts.flatMap((q) => q[f] || []); if (all.length) { const e = extremes(all); kv.append(el("span", f + " max / min"), el("span", fmt(e.mx, 4) + " / " + fmt(e.mn, 4))); } } box.append(kv); }
   }
   if ((p.anchors || []).length) { box.append(el("div.rgrp", "Anchors")); const kv = el("div.kv"); for (const a of p.anchors) kv.append(el("span", anchorName(a)), el("span", fmt(a.F, 4) + " kN")); box.append(kv); }
   if (pack.missing && pack.missing.length) box.append(el("div.rgrp", "Not in this file"), el("div", { style: { padding: "2px 12px", color: "var(--muted)", fontSize: "12px" } }, pack.missing.slice(0, 6).join("; ")));
@@ -781,8 +983,8 @@ function status() {
 }
 function menus() {
   PP.menubar($("#menubar"), [
-    ["File", [{ label: "Open results…", key: "Ctrl+O", run: openFile }, "-", { label: "Save a copy with the results inside (HTML)…", run: saveWithResults, enabled: () => !!pack }, { label: "Export picture (PNG)", run: exportPicture, enabled: () => !!pack }, { label: "Tables and CSV…", run: tables, enabled: () => !!pack }]],
-    ["View", [{ label: "Zoom to model", key: "F", run: fit }, "-", { label: "Shadings", check: () => ui.shading, run: () => { ui.shading = !ui.shading; renderAll(); } }, { label: "Contour lines", check: () => ui.contours, run: () => { ui.contours = !ui.contours; renderAll(); } },
+    ["File", [{ label: "Open results…", key: "Ctrl+O", run: openFile }, "-", { label: "Save a copy with the results inside (HTML)…", run: saveWithResults, enabled: () => !!pack }, { label: "Export picture (PNG)", run: exportPicture, enabled: () => !!pack }, { label: "Report (Word or PDF)…", run: reportDialog, enabled: () => !!pack }, { label: "Tables and CSV…", run: tables, enabled: () => !!pack }]],
+    ["View", [{ label: "Zoom to model", key: "F", run: fit }, { label: "Side by side…", check: () => !!other, run: () => other ? closeSide() : compareDialog(), enabled: () => !!pack }, "-", { label: "Shadings", check: () => ui.shading, run: () => { ui.shading = !ui.shading; renderAll(); } }, { label: "Contour lines", check: () => ui.contours, run: () => { ui.contours = !ui.contours; renderAll(); } },
       { label: "Arrows", check: () => ui.arrows, run: () => { ui.arrows = !ui.arrows; renderAll(); } }, { label: "Mesh lines", check: () => ui.meshLines, run: () => { ui.meshLines = !ui.meshLines; renderAll(); } }, "-",
       { head: "Theme" }, ...["auto", "light", "dark"].map((t) => ({ label: { auto: "Same as Windows", light: "Light", dark: "Dark" }[t], run: () => { PP.theme(t); renderAll(); } }))]],
     ...["Deformations", "Stresses", "Pore pressures", "Structures"].map((g) => [g, () => TYPES.filter((t) => t.group === g && !(t.d2 && is3D()) && !(t.d3 && !is3D())).map((t) => ({ label: t.label, check: () => ui.type === t.key, enabled: () => !!pack && available(phase(), t), run: () => setType(t.key) }))]),
@@ -799,7 +1001,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "f" && pack) fit();
   else if (e.key === "PageDown" && pack) setPhase(ui.phase + 1);
   else if (e.key === "PageUp" && pack) setPhase(ui.phase - 1);
-  else if (e.key === "Escape") { ui.tool = null; ui.sectionPts = []; $("#hint").textContent = ""; renderSide(); draw(); }
+  else if (e.key === "Escape") { if (!ui.tool && other) return closeSide(); ui.tool = null; ui.sectionPts = []; $("#hint").textContent = ""; renderSide(); draw(); }
 });
 const stage = $("#stage");
 stage.addEventListener("dragover", (e) => { e.preventDefault(); });
@@ -813,7 +1015,7 @@ async function start() {
   const q = new URLSearchParams(location.search);
   if (window.PPR_START) { await loadBuffer(window.PPR_START, window.PPR_START_NAME); if (window.PPR_START_UI) { Object.assign(ui, window.PPR_START_UI); fitted = false; ui.autoScale = autoScale(phase()); renderAll(); if (window.PPR_START_UI.section) showSection(); if (window.PPR_START_UI.curve) showCurve(); } return; }
   if (embedded) { const b = Uint8Array.from(atob(embedded.textContent.trim()), (c) => c.charCodeAt(0)); await loadBuffer(b.buffer, ""); return; }
-  if (q.get("pack")) { try { const r = await fetch(q.get("pack")); await loadBuffer(await r.arrayBuffer(), q.get("name") || ""); return; } catch (e) { PP.toast("Could not read the results: " + e.message); } }
+  if (q.get("pack")) { try { const r = await fetch(q.get("pack")); await loadBuffer(await r.arrayBuffer(), q.get("name") || ""); packKey = (q.get("pack").match(/results\/(\w+)/) || [])[1] || ""; return; } catch (e) { PP.toast("Could not read the results: " + e.message); } }
   stage.append(el("div.drop#drop", el("div.card", icon("viewer"), el("h2", "Open Plaxis results"), el("p", "Drop a results file (.ppr) here, or pick one. Calculate in Plaxis writes it beside the model. No Plaxis or licence is needed to look at it."),
     el("button.btn.primary", { onclick: openFile }, icon("open"), "Open results…"))));
 }

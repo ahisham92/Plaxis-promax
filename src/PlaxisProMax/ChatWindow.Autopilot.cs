@@ -70,8 +70,11 @@ internal sealed partial class ChatWindow
         var auto = new MenuItem { Header = "New autopilot chat", ToolTip = "Type a goal and approve the plan once; the coordinator and the workers then carry on without asking you until it is met." };
         auto.Click += (_, _) => NewAutopilotChat();
         var menu = new ContextMenu { PlacementTarget = from, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+        var beside = new MenuItem { Header = "Another chat at the same time", ToolTip = $"A chat in a window of its own that works while this one does, up to {Tools.ChangeTurns.MaxChats} at once. They all read at the same time; one at a time changes the project." };
+        beside.Click += (_, _) => OpenAnother();
         menu.Items.Add(plain);
-        menu.Items.Add(auto);
+        if (!_extra) menu.Items.Add(auto);
+        menu.Items.Add(beside);
         menu.IsOpen = true;
     }
 

@@ -96,7 +96,7 @@ internal sealed partial class ChatWindow
 
     private void Bridge(string kind, string text, string state = "", string tool = "", string? id = null)
     {
-        if (_sample) return;
+        if (_sample || _extra) return;
         Modeller.ChatBridge.Add(kind, text, state, tool, id);
     }
 }

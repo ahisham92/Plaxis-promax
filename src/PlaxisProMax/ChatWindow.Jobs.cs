@@ -125,9 +125,14 @@ internal sealed partial class ChatWindow
         _follow = true;
         ShowTitle();
         if (_sample) return;
-        ChatScope.Set(_conversation.Key, _conversation.Title, _conversation.Id);
-        ChatJobs.ChatModel = ChatAuto.ParseModel(_conversation.Model);
-        ChatJobs.ChatEffort = ChatAuto.ParseEffort(_conversation.Effort);
+        HideUndoAll();
+        if (_heldFor.Length > 0 && _heldFor != ChatKey) HoldTurn(false);
+        if (!_extra)
+        {
+            ChatScope.Set(_conversation.Key, _conversation.Title, _conversation.Id);
+            ChatJobs.ChatModel = ChatAuto.ParseModel(_conversation.Model);
+            ChatJobs.ChatEffort = ChatAuto.ParseEffort(_conversation.Effort);
+        }
         _crew = new Crew(a => Dispatcher.BeginInvoke(a), _conversation, () => _claude, new CrewHost
         {
             Changed = ShowJobs,
@@ -141,7 +146,7 @@ internal sealed partial class ChatWindow
             MainStepRunning = () => _steps.Count > 0,
             Backup = BackupProjectAsync,
             SignInLost = () => Error("Your Claude sign-in has expired. Sign in again in Settings > Claude; the jobs carry on when you send them a message."),
-        });
+        }, main: !_extra);
         ShowJobs();
     }
 

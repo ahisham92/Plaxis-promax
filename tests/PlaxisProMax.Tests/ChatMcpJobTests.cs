@@ -105,6 +105,39 @@ internal static class ChatMcpJobTests
             var fromMain = await Call(null, "chat_jobs", new { action = "start", title = "Wall forces per phase", task = "Read the plate forces of every phase into a CSV file.", single = "one read", @new = true });
             check("job calls: the coordinator starts a job, with its kind, model and effort picked", !fromMain.Error && jobs.Count == 3 && jobs[2] is { Title: "Wall forces per phase", Model.Length: > 0, Effort.Length: > 0 }, fromMain.Text);
 
+            // Two more chat windows. One changes the project at a time; the others read, and each has its own approvals.
+            var (left, right) = (JobBoard.ChatKey("left00000001"), JobBoard.ChatKey("right0000001"));
+            foreach (var j in jobs) board.Stop(j.Number, now);
+            foreach (var key in new[] { left, right }) ChatJobs.Boards.Set(key, new JobBoard([]), false, null);
+            mcp.NewTask(left, "Left chat", "Make points"); mcp.NewTask(right, "Right chat", "Delete points");
+            mcp.Busy(left, true); mcp.Busy(right, true);
+            asker.Asked.Clear();
+            var l1 = await Call(left, "run_commands", new { commands = new[] { "point 7 7", "delete Point_7" } });
+            var r1 = await Call(right, "run_commands", new { commands = new[] { "delete Point_8" } });
+            var r2 = await Call(right, "status", new { });
+            check("chats: while one changes the project another is told so before any card, and may read",
+                !l1.Error && r1.Error && r1.Text.Contains("Left chat") && !r2.Error && asker.Asked.Count == 1 && asker.Asked[0].Chat == left, l1.Text + " | " + r1.Text);
+            mcp.Busy(left, false);
+            check("undo all: offered to the chat that changed the project, not to the other", mcp.CanUndoAll(left) is { Changes: 1, Asked: "Make points" } && mcp.CanUndoAll(right) is null, "");
+            var r3 = await Call(right, "run_commands", new { commands = new[] { "point 9 9", "delete Point_9" } });
+            check("chats: when the first has finished the second may change it", !r3.Error && mcp.CanUndoAll(left) is null && mcp.CanUndoAll(right) is not null, r3.Text);
+            var early = await mcp.UndoAllAsync(left, CancellationToken.None);
+            mcp.Busy(right, false);
+            var order = await mcp.UndoAllAsync(left, CancellationToken.None);
+            check("undo all: another chat's later work goes first", early.IsError && order.IsError && order.Text.Contains("Right chat"), early.Text + " | " + order.Text);
+            var back = await mcp.UndoAllAsync(right, CancellationToken.None);
+            check("undo all: takes back that job's two steps", !back.IsError && back.Text.Contains("2 steps"), back.Text);
+            var back2 = await Call(left, "undo", new { all = true });
+            check("undo all: then the chat before it, asked for in words", !back2.Error && back2.Text.Contains("2 steps") && mcp.CanUndoAll(left) is null, back2.Text);
+
+            mcp.NewTask(left, "Left chat", "A ready model");
+            var had = PlaxisProMax.Modeller.Studio.Server.Session.New("2D", "Mine").Model!.ToJsonString();
+            var ready = await Call(left, "ready_model", new { action = "make", kind = "slope" });
+            var changed = PlaxisProMax.Modeller.Studio.Server.Session.Get().Model!.ToJsonString() != had;
+            var undone = await mcp.UndoAllAsync(left, CancellationToken.None);
+            check("undo all: the Modeller has its model back", !ready.Error && changed && !undone.IsError && PlaxisProMax.Modeller.Studio.Server.Session.Get().Model!.ToJsonString() == had, ready.Text[..Math.Min(200, ready.Text.Length)] + " | " + undone.Text);
+            ChatJobs.Boards.Remove(left); ChatJobs.Boards.Remove(right);
+
             JobPause.Pause(JobPause.ForUser, DateTime.UtcNow);
             var paused = await Call(builder.Key, "status", new { });
             var main = await Call(null, "status", new { });

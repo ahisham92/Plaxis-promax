@@ -41,8 +41,9 @@ internal sealed partial class ChatWindow
         var pill = new Button { Content = row, Padding = new Thickness(ChatUi.S1, 0, ChatUi.S1, 0), Margin = new Thickness(0, 0, ChatUi.S2, 0), VerticalAlignment = VerticalAlignment.Center };
         pill.SetResourceReference(StyleProperty, "SpmChatGhost");
         pill.Click += (_, _) => PhoneClicked();
-        PhoneLink.Changed += () => Dispatcher.BeginInvoke(ShowPhone);
         _phonePill = pill;
+        if (_extra) { pill.Visibility = Visibility.Collapsed; return pill; }
+        PhoneLink.Changed += () => Dispatcher.BeginInvoke(ShowPhone);
         ShowPhone();
         return pill;
     }

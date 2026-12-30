@@ -76,6 +76,7 @@ def op_connect(args):
     _state["s_o"] = _state["g_o"] = _state["output_port"] = None
     s_i, g_i = _new_server(_state["input_port"])
     _state["s_i"], _state["g_i"] = s_i, g_i
+    _count_commands(s_i)
     return op_status({})
 
 
@@ -84,6 +85,7 @@ def _input():
         if _state["input_port"] is None:
             raise UserError("Not connected to Plaxis yet.")
         _state["s_i"], _state["g_i"] = _new_server(_state["input_port"])
+        _count_commands(_state["s_i"])
     return _state["s_i"], _state["g_i"]
 
 
@@ -361,6 +363,7 @@ def op_run_code(args):
 def op_new_project(args):
     s_i, g_i = _input()
     s_i.new()
+    _forget_steps()
     _state["s_o"] = _state["g_o"] = _state["output_port"] = None
     return op_status({})
 
@@ -371,6 +374,7 @@ def op_open_project(args):
     if not os.path.exists(path):
         raise UserError("There is no project at {}.".format(path))
     s_i.open(path)
+    _forget_steps()
     _state["s_o"] = _state["g_o"] = _state["output_port"] = None
     return op_status({})
 
@@ -396,6 +400,140 @@ def op_undo(args):
             return {"undone": done, "stopped": _one_line(ex)}
         done += 1
     return {"undone": done}
+
+
+# Undo all: every command that goes to Plaxis is counted, so a whole job can be taken back with Plaxis's own undo.
+_steps = {"era": 0, "sure": 0, "maybe": 0}
+
+# Commands that Plaxis may not keep as a step to undo. They are counted apart, and an undo goes that much further only
+# when the project does not yet look as it did.
+_NOT_A_STEP = {
+    "echo", "tabulate", "info", "infolist", "help", "commands", "commandsrt", "map", "view", "preview", "previewphase", "viewmesh", "viewflowmesh",
+    "gotosoil", "gotostructures", "gotomesh", "gotoflow", "gotostages", "save", "saveas", "calculate", "mesh", "selectmeshpoints", "exportmodel", "undo", "redo",
+}
+
+
+def _forget_steps():
+    """Another project is open: the steps counted so far belong to the one before."""
+    _steps["era"] += 1
+    _steps["sure"] = _steps["maybe"] = 0
+
+
+def _count_commands(server):
+    """Counts what goes to Plaxis, at the one place in plxscripting that every command passes."""
+    _forget_steps()
+    holder, name = getattr(server, "connection", None), "request_commands"
+    if not callable(getattr(holder, name, None)):
+        holder, name = server, "call_and_handle_command"
+    send = getattr(holder, name, None)
+    if not callable(send) or getattr(send, "counts", False):
+        return
+
+    def counted(*commands, **more):
+        answer = send(*commands, **more)
+        for command in commands:
+            for one in command if isinstance(command, (list, tuple)) else (command,):
+                words = str(one).split()
+                word = words[0].lower() if words else ""
+                if word == "undo":
+                    _steps["sure"] = max(0, _steps["sure"] - 1)
+                elif word == "redo":
+                    _steps["sure"] += 1
+                elif word:
+                    _steps["maybe" if word in _NOT_A_STEP else "sure"] += 1
+        return answer
+
+    counted.counts = True
+    try:
+        setattr(holder, name, counted)
+    except Exception:
+        pass  # counted as nothing: Undo all then says that it can't tell how far to go
+
+
+def _names_now(g_i):
+    """The names in every collection: enough to see whether the project holds what it held before."""
+    _fresh()
+    out = {}
+    for name in COLLECTIONS:
+        items = _safe(lambda: list(getattr(g_i, name)), None)
+        if items:
+            out[name] = [re.sub(r" at 0x[0-9a-fA-F]+", "", str(_label(i))) for i in items[:SNAPSHOT_PER_COLLECTION]]
+    return out
+
+
+def _names_differ(before, now):
+    """What is still different, in a few words each."""
+    out = []
+    for name in COLLECTIONS:
+        a, b = list(before.get(name) or []), list(now.get(name) or [])
+        if a == b:
+            continue
+        more, less = [x for x in b if x not in a], [x for x in a if x not in b]
+        if more:
+            out.append("{}: still has {}".format(name, ", ".join(more[:5])))
+        if less:
+            out.append("{}: is missing {}".format(name, ", ".join(less[:5])))
+        if not more and not less:
+            out.append("{}: {} before, {} now".format(name, len(a), len(b)))
+    return out
+
+
+def op_undo_mark(args):
+    """Where a job starts: how many steps Plaxis has had, and what the project holds."""
+    s_i, g_i = _input()
+    return {"era": _steps["era"], "sure": _steps["sure"], "maybe": _steps["maybe"],
+            "file": str(_value_of(g_i.Project, "Filename") or ""), "names": _names_now(g_i)}
+
+
+UNDO_FURTHER = 20
+
+
+def op_undo_to(args):
+    """
+    Takes back everything since a mark, with Plaxis's own undo. The commands counted since then say how many steps that
+    is; the names in the project say whether it is right. Where they don't match, it looks a few steps further and then
+    goes back to the counted place, and says what is different instead of calling it done.
+    """
+    s_i, g_i = _input()
+    mark = args.get("mark") or {}
+    if mark.get("era") != _steps["era"] or str(_value_of(g_i.Project, "Filename") or "") != (mark.get("file") or "") and mark.get("file"):
+        raise UserError("Another project was opened since then, or Plaxis was started again, so Plaxis can't take those steps back.")
+    names = mark.get("names") or {}
+    wanted = max(0, _steps["sure"] - int(mark.get("sure") or 0))
+    extra = max(0, _steps["maybe"] - int(mark.get("maybe") or 0))
+
+    def step(word):
+        try:
+            s_i.call_and_handle_command(word)
+            return None
+        except Exception as ex:
+            if _looks_disconnected(ex):
+                raise
+            return _one_line(ex)
+
+    done, stopped = 0, None
+    while done < wanted and stopped is None:
+        stopped = step("undo")
+        done += stopped is None
+    now = _names_now(g_i)
+    same, further = now == names, 0
+    while not same and stopped is None and further < extra + UNDO_FURTHER:
+        if step("undo") is not None:
+            break
+        further += 1
+        same = _names_now(g_i) == names
+    if not same and further:
+        for _ in range(further):
+            if step("redo") is not None:
+                break
+            further -= 1
+        now = _names_now(g_i)
+    out = {"undone": done + further, "counted": wanted, "same_objects": same}
+    if stopped:
+        out["stopped"] = stopped
+    if not same:
+        out["different"] = _names_differ(names, now)
+    return out
 
 
 MODES = {"soil": "gotosoil", "structures": "gotostructures", "mesh": "gotomesh", "flow": "gotoflow", "stages": "gotostages"}

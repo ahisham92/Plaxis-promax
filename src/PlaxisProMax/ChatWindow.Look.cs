@@ -116,7 +116,8 @@ internal sealed partial class ChatWindow
         var name = _conversation.Name.Trim();
         _chatName.Text = name.Length > 0 && (_sample || _conversation.Items.Count > 0) ? name : "Plaxis ProMax";
         _chatName.ToolTip = _chatName.Text;
-        if (!_sample) Modeller.ChatBridge.ChatName(_chatName.Text);
+        if (_extra) Title = "Plaxis ProMax: " + (_chatName.Text == "Plaxis ProMax" ? "another chat" : _chatName.Text);
+        else if (!_sample) Modeller.ChatBridge.ChatName(_chatName.Text);
         _typeLabel.Text = ChatTypes.Label(ChatTypes.Of(_conversation));
         ShowPickers();
         ShowUsage();

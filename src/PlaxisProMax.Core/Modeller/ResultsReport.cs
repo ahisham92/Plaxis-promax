@@ -164,5 +164,5 @@ public static class ResultsReport
         return best;
     }
 
-    private static string G(double v) => Math.Abs(v) is >= 1e6 or (< 1e-3 and > 0) ? v.ToString("0.###E+0", CultureInfo.InvariantCulture) : Math.Abs(v) >= 100 ? v.ToString("0.#", CultureInfo.InvariantCulture) : v.ToString("0.###", CultureInfo.InvariantCulture);
+    private static string G(double v) => v == 0 ? "0" : Math.Abs(v) is >= 1e6 or (< 1e-3 and > 0) ? v.ToString("0.###E+0", CultureInfo.InvariantCulture) : Math.Abs(v) >= 100 ? v.ToString("0.#", CultureInfo.InvariantCulture) : v.ToString("0.###", CultureInfo.InvariantCulture);
 }

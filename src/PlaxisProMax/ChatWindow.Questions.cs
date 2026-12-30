@@ -70,6 +70,9 @@ internal sealed partial class ChatWindow
             _questionsTimer.Tick += (_, _) => DeliverAnswers(now: false);
             _questionsTimer.Start();
             Closed += (_, _) => _questionsTimer.Stop();
+        }
+        if (!_sample && !_extra)
+        {
             PhoneLink.Changed += () => Dispatcher.BeginInvoke(() => SyncPhoneQuestions(again: true));
             Handoff.Presenter = (request, jobKey) =>
             {
@@ -315,7 +318,7 @@ internal sealed partial class ChatWindow
         AddItem(new ChatItem { Kind = "user", Text = shown, Time = DateTime.UtcNow });
         Save();
         QuestionsChanged();
-        _mcp().NewTask();
+        NewTask("");
         SetBusy(true);
         _turnStart = DateTime.UtcNow;
         _lastActivity = DateTime.UtcNow;
@@ -566,7 +569,9 @@ internal sealed partial class ChatWindow
                 : "Away mode is off: approvals and questions show again.");
             Save();
         };
-        if (!_sample)
+        // Another chat's window: Away and the phone are switched in the main one.
+        if (_extra) pill.Visibility = Visibility.Collapsed;
+        else if (!_sample)
         {
             Away.StoreFile = System.IO.Path.Combine(AgentSettings.Folder, "away.txt");
             Away.Restore();

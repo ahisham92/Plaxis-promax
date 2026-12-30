@@ -123,7 +123,7 @@ internal sealed partial class ChatWindow
     /// <summary>Puts the window where it was last time (when that is still on a screen), large when it was large.</summary>
     private void RestorePlace()
     {
-        if (_sample) return;
+        if (_sample || _extra) return;
         try
         {
             if (!File.Exists(PlaceFile)) return;
@@ -146,7 +146,7 @@ internal sealed partial class ChatWindow
 
     private void SavePlace()
     {
-        if (_sample) return;
+        if (_sample || _extra) return;
         try
         {
             var r = RestoreBounds.IsEmpty ? new Rect(Left, Top, Width, Height) : RestoreBounds;

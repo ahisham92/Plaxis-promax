@@ -100,6 +100,28 @@ with 50,000 nodes, 150,000 stress points and 10 phases, every result kept, is 28
 keeping only displacements for the last 3 phases, 1.1 MB. A model four times that size scales about in proportion.
 The format is in `ppm_build.py` (`write_pack`, `read_pack`); files in the first format still open.
 
+## The options of 0.7.0
+
+| Option | In the window | In the chat | Code |
+|---|---|---|---|
+| Ready-made models | File > Ready-made model | `ready_model` | `ReadyModels.cs` |
+| Import DXF, DWG, Excel, CSV | Soil mode > Import | `import_to_modeller` | `ModelImport.cs` |
+| Copy, mirror, move | Edit > Copy, Mirror | `modeller_copy` | `ModelEdit.cs` |
+| What-if runs | Ribbon > What-if | `what_if_runs` | `WhatIf.cs` |
+| Report, largest and smallest forces | Viewer: Report, Tables | `results_report`, `read_results` | `ResultsReport.cs` |
+| Tunnels, drains, wells, hinges, prescribed displacements, soils, phase settings, dynamics | toolbar and forms | `modeller_edit` | `ModelChecks.cs`, `ppm_build.py` |
+
+- A `.ppm` that uses any of the new keys is saved as version 2, which older programs refuse to open; any other stays version 1.
+- Tunnels, drains and hinges are 2D only. A phase with creep, consolidation or coupled flow needs the Advanced
+  licence and a dynamic phase needs Ultimate (Bentley's own lists); the check says so before a run.
+- What-if runs take one licence and run one case after another. A case that fails doesn't stop the rest.
+- **Undo all** uses Plaxis's own undo. The commands sent since the request started say how many steps, and the names
+  in the project say whether that was right; where they don't match it looks up to twenty steps further, goes back when that
+  doesn't help, and says what is different. Changes made by hand in between are taken back too. A value changed by hand is
+  not seen by the check, which compares objects, not values.
+- **Several chats**: the first chat to change the project has the turn until its answer (and its jobs) end; a change
+  from another is refused with the reason, and reading always works (`Tools/UndoAll.cs`, `ChangeTurns`).
+
 ## What to know
 
 - The Modeller's mesh view is a **preview** drawn to show where the mesh is finer. Plaxis makes the real mesh when it

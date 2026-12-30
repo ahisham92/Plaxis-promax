@@ -466,7 +466,7 @@ const PP = (() => {
       this.drag = null;
       canvas.addEventListener("wheel", (e) => {
         e.preventDefault();
-        const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+        const r = canvas.getBoundingClientRect(), mx = this.local(e.clientX - r.left), my = e.clientY - r.top;
         const [wx, wy] = this.toWorld(mx, my);
         const f = Math.exp(-e.deltaY * 0.0015);
         this.s = clamp(this.s * f, 0.05, 50000);
@@ -489,12 +489,14 @@ const PP = (() => {
     }
     size() {
       const r = this.c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
-      this.w = r.width; this.h = r.height; this.dpr = dpr;
+      this.w = this.half ? r.width / 2 : r.width; this.h = r.height; this.dpr = dpr;
       if (this.c.width !== Math.round(r.width * dpr) || this.c.height !== Math.round(r.height * dpr)) {
         this.c.width = Math.round(r.width * dpr); this.c.height = Math.round(r.height * dpr);
       }
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+    /** With two views side by side (half), both share one zoom: a place in the right one is the same place in the left. */
+    local(x) { return this.half && x >= this.w ? x - this.w : x; }
     fit(x0, y0, x1, y1, pad = 60) {
       this.size();
       const w = Math.max(x1 - x0, 1e-6), h = Math.max(y1 - y0, 1e-6);

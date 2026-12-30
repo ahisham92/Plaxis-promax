@@ -84,6 +84,18 @@ public sealed class StudioSession
         return Get();
     }
 
+    /// <summary>Puts back a model as it was (Undo all), under the file it had. What is on disk is not touched.</summary>
+    public int Restore(Snapshot was)
+    {
+        lock (_gate)
+        {
+            _model = (JsonObject?)was.Model?.DeepClone();
+            _path = was.Path;
+            _dirty = was.Model is not null;
+            return ++_rev;
+        }
+    }
+
     /// <summary>A new model of the program's own blank kind, or a sample by its name.</summary>
     public Snapshot New(string product, string? title = null, string? sample = null)
     {
