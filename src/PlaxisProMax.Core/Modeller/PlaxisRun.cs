@@ -192,18 +192,20 @@ public sealed class PlaxisRun
             CalcAnswer = calc;
             var phases = (calc["phases"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
             var ok = phases.Count(p => p["CalculationResult"]?.ToString() is "OK" or "1" or "ok");
-            if (calc["stopped_at"] is { } stopped) Say("  stopped at " + stopped);
+            var bad = (calc["failed"] as JsonArray)?.Select(x => x?.ToString()).Where(x => !string.IsNullOrEmpty(x)).ToList() ?? [];
+            var why = bad.Count > 0 ? "failed: " + string.Join(", ", bad) : "";
+            if (why.Length > 0) Say("  " + why);
             if (ok < phases.Count)
             {
                 var notOk = phases.Where(p => p["CalculationResult"]?.ToString() is not ("OK" or "1" or "ok"))
                     .Select(p => (p["Identification"] ?? p["label"])?.ToString()).Where(n => !string.IsNullOrEmpty(n)).Take(8).ToList();
                 Warning = ok == 0
                     ? "No phase ended OK, so there are no results."
-                    : $"Only {ok} of {phases.Count} phases ended OK" + (calc["stopped_at"] is { } at ? $" (stopped at {at})" : "") +
+                    : $"Only {ok} of {phases.Count} phases ended OK" + (why.Length > 0 ? $" ({why})" : "") +
                       ". The results file has only those; these have no results: " + string.Join(", ", notOk) + ".";
                 Say("  " + Warning);
             }
-            End($"{ok} of {phases.Count} phases ended OK" + (calc["stopped_at"] is { } where ? $", stopped at {where}" : ""));
+            End($"{ok} of {phases.Count} phases ended OK" + (why.Length > 0 ? ", " + why : ""));
 
             Begin(4);
             var export = await Call(link, "export_results", new JsonObject { ["model"] = model, ["save_as"] = ResultsPath, ["keep"] = o.Keep?.DeepClone() }, 2 * 3600, ct).ConfigureAwait(false);
@@ -215,8 +217,8 @@ public sealed class PlaxisRun
             if (o.KeepOpen) End("Kept open, as asked: the licence stays in use until you close Plaxis.");
             else
             {
-                await Close(link).ConfigureAwait(false);
-                End("Plaxis closed");
+                var left = await Close(link).ConfigureAwait(false);
+                End(left == 0 ? "Plaxis closed" : "Plaxis Input closed. Plaxis Output is still open and keeps its licence: close it by hand.");
             }
             State = "done";
             Say("Done. Results: " + ResultsPath);
@@ -229,8 +231,10 @@ public sealed class PlaxisRun
             State = "failed";
             if (!o.KeepOpen && link is not null)
             {
-                try { await Close(link).ConfigureAwait(false); } catch (Exception) { }
-                Steps[5].State = "done"; Steps[5].Detail = "Plaxis closed after the failure";
+                var left = 0;
+                try { left = await Close(link).ConfigureAwait(false); } catch (Exception) { }
+                Steps[5].State = "done";
+                Steps[5].Detail = left == 0 ? "Plaxis closed after the failure" : "Plaxis Output is still open and keeps its licence: close it by hand.";
             }
             if (!o.KeepOpen) KillPlaxis();
         }
@@ -240,8 +244,10 @@ public sealed class PlaxisRun
         }
     }
 
-    private async Task Close(PlaxisLink link)
+    /// <summary>Closes the run's Plaxis, Input and the Output it opened. Returns how many Output programs would not close.</summary>
+    private async Task<int> Close(PlaxisLink link)
     {
+        var outputs = _plaxis is { HasExited: false } input ? PlaxisOutputs.Of(input) : [];
         try { await link.CallAsync("close_project", new JsonObject { ["save"] = true }, 120000, CancellationToken.None).ConfigureAwait(false); }
         catch (Exception) { }
         if (_plaxis is { HasExited: false } p)
@@ -249,11 +255,14 @@ public sealed class PlaxisRun
             try { p.CloseMainWindow(); } catch (InvalidOperationException) { }
             if (!p.WaitForExit(20000)) KillPlaxis();
         }
-        LicenceInUse = false;
+        var left = PlaxisOutputs.Close(outputs);
+        LicenceInUse = left > 0;
+        return left;
     }
 
     private void KillPlaxis()
     {
+        // The whole tree: Input and the Output it opened.
         try { if (_plaxis is { HasExited: false } p) p.Kill(entireProcessTree: true); }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
         LicenceInUse = false;

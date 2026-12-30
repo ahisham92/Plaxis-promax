@@ -46,9 +46,10 @@ Only **Calculate in Plaxis** uses Plaxis, and so a licence, and only while it ru
 2. Connect to it with Plaxis's own Python.
 3. Build the model in a new project and mesh it (`ppm_build.py`). The project is saved in a folder beside the model:
    `<model> (Plaxis)\<model>.p2dx` or `.p3d`.
-4. Calculate the phases (one by one with a save after each by default, so a failed phase keeps the ones before it).
+4. Calculate the phases (one by one with a save after each by default: a phase that fails stops only the phases that
+   build on it, and the rest are still calculated).
 5. Copy the results from Output into the results file beside the model (`<model>.ppr`).
-6. Close Plaxis (the licence is given back). "Keep Plaxis open" leaves it open, and the licence in use, until you close it.
+6. Close Plaxis, both Input and the Output it opened to read the results (each holds a licence, given back here). "Keep Plaxis open" leaves it open, and the licence in use, until you close it.
 
 Stop closes Plaxis at once. If anything fails, Plaxis is closed too, so the licence is never left taken. From the chat,
 `calculate_in_plaxis` always asks before it starts, because it takes a licence.
@@ -72,7 +73,7 @@ script). That is the same builder.
 | `structures` | `id`, `type`, `name`, `points`, `material`, `interfaces`, and for loads their values (`qx`, `qy`...); in 3D walls and piles have a `depth` |
 | `waterlevels` | `id`, `points` |
 | `mesh` | `coarseness`, `refine` (`object` and `factor`) |
-| `phases` | `id`, `name`, `parent`, `calc` (K0 procedure, Gravity loading, Plastic, Consolidation, Safety...), `active` (id to true or false), `loads` (values per load in this phase), `water` (the water level used), and when needed `time` (consolidation) and `reset_displacements` |
+| `phases` | `id`, `name`, `parent`, `calc` (K0 procedure, Gravity loading, Plastic, Consolidation, Safety...), `active` (id to true or false; `layer0`, `layer1`... for whole soil layers), `loads` (values per load in this phase), `prestress` (the force an anchor is stressed to in this phase), `water` (the water level used), and when needed `time` (consolidation) and `reset_displacements` |
 
 **Results (.ppr)**: written by Calculate in Plaxis beside the model. For each phase: its name, calculation type, how it
 ended, ΣMstage and ΣMsf, node coordinates and displacements, stress point coordinates and stresses, pore pressures,

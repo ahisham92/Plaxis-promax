@@ -57,7 +57,7 @@ def excavation_2d():
         {"id": "p0", "name": "Initial phase", "calc": "K0 procedure", "parent": None, "active": dict(off)},
         {"id": "p1", "name": "Wall and surcharge", "calc": "Plastic", "parent": "p0", "active": {"wall": True, "q1": True}, "loads": {"q1": {"qy": -10}}},
         {"id": "p2", "name": "Excavate to -3.0 m", "calc": "Plastic", "parent": "p1", "active": {"exc1": False}},
-        {"id": "p3", "name": "Install and prestress anchor", "calc": "Plastic", "parent": "p2", "active": {"anc1": True, "grout1": True}},
+        {"id": "p3", "name": "Install and prestress anchor", "calc": "Plastic", "parent": "p2", "active": {"anc1": True, "grout1": True}, "prestress": {"anc1": 300}},
         {"id": "p4", "name": "Excavate to -7.0 m", "calc": "Plastic", "parent": "p3", "active": {"exc2": False}},
         {"id": "p5", "name": "Excavate to -10.0 m, lower water", "calc": "Plastic", "parent": "p4", "active": {"exc3": False}, "water": "wl1"},
         {"id": "p6", "name": "Factor of safety", "calc": "Safety", "parent": "p5", "active": {}},
