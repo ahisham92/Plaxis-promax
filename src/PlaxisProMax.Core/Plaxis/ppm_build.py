@@ -32,6 +32,10 @@ SOIL_MODELS = {
     "Hardening soil": (3, "Hardening soil"),
     "HS small": (4, "HS small"),
     "Soft soil": (5, "Soft soil"),
+    # By their words only: a number that means another model in some version would be set without a word.
+    "Soft soil creep": (None, "Soft soil creep"),
+    "Jointed rock": (None, "Jointed rock"),
+    "Hoek-Brown": (None, "Hoek-Brown"),
 }
 
 DRAINAGE = {"Drained": 0, "Undrained A": 1, "Undrained B": 2, "Undrained C": 3, "Non-porous": 4}
@@ -60,10 +64,39 @@ SOIL_FIELDS = {
     "Rinter": ["Rinter"],
     "K0": ["K0Primary", "K0X"],
     "Su": ["sURef", "Su"],
+    "OCR": ["OCR"],
+    "POP": ["POP"],
+    # Values that grow with depth, below yref.
+    "Einc": ["Einc", "EInc"],
+    "cinc": ["cInc", "cinc"],
+    "Suinc": ["sUInc", "Suinc"],
+    "yref": ["verticalRef", "yRef"],
+    # Soft soil creep
+    "mu": ["muModified", "mu*"],
+    # Hoek-Brown (E is the rock mass's)
+    "sigmaci": ["UnconfinedCompressiveStrength", "sigmaCI"],
+    "mi": ["HoekBrownParameter", "mi"],
+    "GSI": ["GeologicalStrengthIndex", "GSI"],
+    "D": ["DisturbanceFactor", "D"],
+    "psimax": ["MaximumDilatationAngle", "MaximumDilitationAngle", "psiMax"],
+    "sigmapsi": ["MinorPrincipalStress", "sigmaPsi"],
+    # Jointed rock: the intact rock, then up to three joint directions
+    "E1": ["ERef1", "E1"],
+    "nu1": ["nu1"],
+    "E2": ["ERef2", "E2"],
+    "nu2": ["nu2"],
+    "G2": ["GRef2", "G2"],
+    # Damping, for dynamic phases
+    "rayleighA": ["RayleighAlpha"],
+    "rayleighB": ["RayleighBeta"],
 }
+for _n in ("1", "2", "3"):
+    SOIL_FIELDS.update({"c_" + _n: ["cRef" + _n], "phi_" + _n: ["phi" + _n], "psi_" + _n: ["psi" + _n],
+                        "dip_" + _n: ["alpha1" + _n], "strike_" + _n: ["alpha2" + _n], "tension_" + _n: ["TensileStrength" + _n]})
 
 PLATE_FIELDS = {"EA": ["EA1", "EA"], "EI": ["EI"], "w": ["w", "W"], "nu": ["StructNu", "nu"], "d": ["d"],
-                "E": ["E1", "E"], "t": ["d"], "gamma": ["Gamma", "gamma"]}
+                "E": ["E1", "E"], "t": ["d"], "gamma": ["Gamma", "gamma"],
+                "Mp": ["Mp"], "Np": ["Np1", "Np"], "Np2": ["Np2"], "rayleighA": ["RayleighAlpha"], "rayleighB": ["RayleighBeta"]}
 ANCHOR_FIELDS = {"EA": ["EA"], "Lspacing": ["Lspacing"], "Fmax": ["FMaxTens", "Fmax"]}
 GEOGRID_FIELDS = {"EA": ["EA1", "EA"]}
 EMBEDDED_FIELDS = {"E": ["E"], "gamma": ["gamma", "Gamma"], "diameter": ["Diameter"], "Lspacing": ["Lspacing"],
@@ -80,7 +113,11 @@ CALC_TYPES = {
     "Consolidation": ["Consolidation"],
     "Safety": ["Safety"],
     "Fully coupled": ["Fully coupled flow-deformation", "Fullycoupled"],
+    "Dynamic": ["Dynamic"],
 }
+
+# How the Modeller words the water in one soil layer or polygon, and Plaxis's word for it.
+WATER_IN = {"global": "Global level", "dry": "Dry", "interpolate": "Interpolate", "head": "Head", "pressure": "User-defined"}
 
 
 # ---- Small helpers ---------------------------------------------------------------------------------------------------
@@ -128,11 +165,14 @@ class Log:
         self.refused = []
         self.failed = []
         self.ids = {}
+        self.names = {}  # Plaxis's name of each object -> the Modeller's id, to label the results
 
     def ok(self, what, obj=None, ident=None):
-        self.made.append(what if obj is None else "{} ({})".format(what, _label(obj)))
+        self.made.append(what if obj is None else "{} ({})".format(what, "{} parts".format(len(obj)) if isinstance(obj, list) else _label(obj)))
         if ident and obj is not None:
             self.ids[ident] = _label(obj)
+            for part in obj if isinstance(obj, list) else [obj]:
+                self.names[_label(part)] = ident
 
     def refuse(self, where, field, why):
         self.refused.append({"object": where, "value": field, "why": why})
@@ -238,13 +278,108 @@ def _pt(p, is_3d):
     return (float(p[0]), float(p[1]), float(p[2])) if is_3d else (float(p[0]), float(p[1]))
 
 
+# ---- Partial factors -----------------------------------------------------------------------------------------------
+
+
+def _factored_soil(m, f, ident, name):
+    """A soil with its strength divided by the partial factors (on tan phi for the friction angle)."""
+    out = dict(m, id=ident, name=name)
+
+    def over(field, factor):
+        if _num(m.get(field)) and _num(factor) and factor > 0:
+            out[field] = m[field] / factor
+    for field in ["c", "cinc"] + ["c_" + n for n in "123"]:
+        over(field, f.get("c"))
+    for field in ("Su", "Suinc"):
+        over(field, f.get("su"))
+    for phi, psi in [("phi", "psi")] + [("phi_" + n, "psi_" + n) for n in "123"]:
+        if _num(m.get(phi)) and _num(f.get("phi")) and f["phi"] > 0:
+            out[phi] = round(math.degrees(math.atan(math.tan(math.radians(m[phi])) / f["phi"])), 6)
+            if _num(m.get(psi)) and m[psi] > out[phi]:
+                out[psi] = out[phi]
+    return out
+
+
+def with_design(model, log=None):
+    """
+    The model with its design approaches worked out: a phase with one uses soils of factored strength and factored
+    loads, and so do the phases that start from it, until one asks for the plain values again (design ""). The soils
+    are ordinary materials with the approach in their name, so Plaxis shows exactly what was calculated.
+    """
+    approaches = {a.get("id"): a for a in model.get("design_approaches") or []}
+    phases = model.get("phases") or []
+    if not any(p.get("design") in approaches for p in phases if p.get("design")):
+        return model
+    model = dict(model, materials=list(model.get("materials") or []))
+    base = {m.get("id"): m for m in model["materials"]}
+    made = {}
+
+    def soil(mid, approach):
+        m = base.get(mid)
+        if m is None or approach is None or m.get("kind", "soil") != "soil" or m.get("model") == "Linear elastic":
+            return mid
+        if m.get("model") == "Hoek-Brown":
+            if log is not None:
+                log.refuse(m.get("name"), "design approach", "partial factors are not applied to Hoek-Brown rock")
+            return mid
+        key = (mid, approach["id"])
+        if key not in made:
+            made[key] = "{}~{}".format(mid, approach["id"])
+            model["materials"].append(_factored_soil(m, approach, made[key], "{} ({})".format(m.get("name") or mid, approach.get("name") or approach["id"])))
+        return made[key]
+    at_start = {}
+    holes = model.get("boreholes") or []
+    for i, layer in enumerate((holes[0].get("layers") if holes else None) or []):
+        at_start["layer{}".format(i)] = layer.get("material")
+    structs = {s.get("id"): s for s in model.get("structures") or []}
+    for sid, s in structs.items():
+        if s.get("type") == "polygon" and s.get("material"):
+            at_start[sid] = s["material"]
+    load_keys = ("qx", "qy", "qz", "fx", "fy", "fz")
+    loads0 = {sid: {k: s[k] for k in load_keys if _num(s.get(k))} for sid, s in structs.items() if s.get("type") in ("lineload", "pointload", "surfaceload")}
+    state, out = {}, []
+    for p in _parents_first(phases):
+        parent = state.get(p.get("parent"))
+        mats0, loads, approach = (dict(parent[0]), {k: dict(v) for k, v in parent[1].items()}, parent[2]) if parent else (dict(at_start), {k: dict(v) for k, v in loads0.items()}, None)
+        before = approach
+        if "design" in p and p["design"] is not None:
+            approach = approaches.get(p["design"])
+        mats0.update(p.get("materials") or {})
+        for sid, v in (p.get("loads") or {}).items():
+            if sid in loads:
+                loads[sid].update({k: x for k, x in v.items() if _num(x)})
+        state[p.get("id")] = (mats0, loads, approach)
+        if approach is None and before is None:
+            out.append(p)
+            continue
+        q = dict(p)
+        touched = set(mats0) if approach is not before else set(p.get("materials") or {})
+        q["materials"] = dict(p.get("materials") or {}, **{sid: soil(mats0[sid], approach) for sid in touched if mats0.get(sid)})
+        touched = set(loads) if approach is not before else set(p.get("loads") or {}) & set(loads)
+        q["loads"] = dict(p.get("loads") or {})
+        for sid in touched:
+            permanent = structs[sid].get("nature") == "permanent"
+            f = (approach or {}).get("load_permanent" if permanent else "load_variable")
+            f = f if _num(f) else 1.0
+            q["loads"][sid] = {k: x * f for k, x in loads[sid].items()}
+        out.append(q)
+    order = {p.get("id"): i for i, p in enumerate(phases)}
+    model["phases"] = sorted(out, key=lambda p: order.get(p.get("id"), 0))
+    return model
+
+
 # ---- Build ---------------------------------------------------------------------------------------------------------
+
+# The last build's objects: Plaxis's name -> the Modeller's id (the results come out under Plaxis's names).
+LAST_NAMES = {}
 
 
 def build(s_i, g_i, model, new_project=True):
     """Builds the whole model in the open Plaxis Input. Returns the log's answer and the map of object ids."""
     log = Log()
+    LAST_NAMES.clear()
     is_3d = model.get("product") == "3D"
+    model = with_design(model, log)
     if new_project:
         try:
             s_i.new()
@@ -277,9 +412,12 @@ def build(s_i, g_i, model, new_project=True):
     objects = {}
     _boreholes(g_i, model, mats, log, is_3d, objects)
     _structures(g_i, model, mats, log, is_3d, objects)
+    if model.get("multipliers"):
+        model = dict(model, _curves=_multipliers(g_i, model, log))
     _water(g_i, model, log, is_3d, objects)
     _mesh(g_i, model, log, is_3d, objects)
-    _phases(g_i, model, log, is_3d, objects)
+    _phases(g_i, model, log, is_3d, objects, mats)
+    LAST_NAMES.update(log.names)
     out = log.answer()
     out["counts"] = {"materials": len(mats), "objects": len(objects), "phases": len(model.get("phases") or [])}
     return out, objects
@@ -334,7 +472,7 @@ def _materials(g_i, model, log, is_3d=False):
         if kind == "soil":
             model_name = m.get("model", "Mohr-Coulomb")
             number, text = SOIL_MODELS.get(model_name, (2, "Mohr-Coulomb"))
-            if set_first(mat, ["SoilModel"], text, Log(), name, "model") is None:
+            if set_first(mat, ["SoilModel"], text, Log() if number else log, name, "model") is None and number:
                 set_first(mat, ["SoilModel"], number, log, name, "model")
             drainage = m.get("drainage", "Drained")
             if set_first(mat, ["DrainageType"], drainage, Log(), name, "drainage") is None:
@@ -343,8 +481,14 @@ def _materials(g_i, model, log, is_3d=False):
                 set_first(mat, ["InterfaceStrengthDetermination"], "Manual", Log(), name, "Rinter")
             if _num(m.get("K0")):
                 set_first(mat, ["K0Determination"], "Manual", Log(), name, "K0")
+            if model_name == "Jointed rock":
+                planes = max([int(n) for n in "123" if _num(m.get("phi_" + n))] or [1])
+                set_first(mat, ["NumberOfPlanes", "NumberOfPlanesIndex"], "{} plane{}".format(planes, "" if planes == 1 else "s"), log, name, "number of joint directions")
         if kind == "plate" and m.get("isotropic", True):
-            set_first(mat, ["Isotropic"], True, Log(), name, "isotropic")
+            set_first(mat, ["Isotropic", "IsIsotropic"], True, Log(), name, "isotropic")
+        if kind == "plate" and _num(m.get("Mp")):
+            # Before Mp and Np: Plaxis has no such values while the plate is elastic.
+            set_first(mat, ["MaterialType", "Elasticity"], "Elastoplastic", log, name, "yielding plate")
         for field, names in fields.items():
             if _num(m.get(field)):
                 set_first(mat, names, float(m[field]), log, name, field)
@@ -421,10 +565,16 @@ def _structures(g_i, model, mats, log, is_3d, objects):
         g_i.gotostructures()
     except Exception as ex:
         log.fail("structures mode", ex)
-    for s in items:
+    for s in sorted(items, key=lambda q: q.get("type") == "hinge"):  # a hinge needs its plates first
         kind = s.get("type")
         name = s.get("name") or s.get("id")
         pts = [_pt(p, is_3d) for p in s.get("points") or []]
+        if kind == "tunnel" and not is_3d:
+            _tunnel(g_i, s, name, pts, mats, log, objects)
+            continue
+        if kind == "hinge":
+            _hinge(g_i, s, name, log, objects)
+            continue
         try:
             obj = _make(g_i, s, kind, pts, is_3d)
         except Exception as ex:
@@ -444,6 +594,20 @@ def _structures(g_i, model, mats, log, is_3d, objects):
             except Exception as ex:
                 log.refuse(name, "material", _one_line(ex))
         _loads_values(obj, s, log, name, is_3d, None)
+        if kind in ("linedisp", "surfdisp"):
+            for axis in ("x", "y", "z") if is_3d else ("x", "y"):
+                v = s.get("u" + axis)
+                set_first(obj, ["Displacement_" + axis], "Free" if not _num(v) else "Fixed" if v == 0 else "Prescribed", log, name, "u" + axis)
+                if _num(v) and v != 0:
+                    set_first(obj, ["u{}_start".format(axis), "u" + axis] if kind == "linedisp" else ["u" + axis, "u{}_start".format(axis)], float(v), log, name, "u" + axis)
+        if kind == "drain" and _num(s.get("head")):
+            set_first(obj, ["h"], float(s["head"]), log, name, "head")
+        if kind == "well":
+            set_first(obj, ["Behaviour"], "Infiltration" if s.get("behaviour") == "infiltration" else "Extraction", log, name, "behaviour")
+            if _num(s.get("Q")):
+                set_first(obj, ["Q", "Q_well"], abs(float(s["Q"])), log, name, "discharge")
+            if _num(s.get("hmin")):
+                set_first(obj, ["Hmin", "h_min"], float(s["hmin"]), log, name, "lowest head")
         if kind == "fixedanchor":
             angle = math.radians(float(s.get("angle", 0)))
             set_first(obj, ["Direction_x"], math.cos(angle), log, name, "direction")
@@ -513,7 +677,120 @@ def _make(g_i, s, kind, pts, is_3d):
         return _pick(g_i.surfload(*pts), "SurfaceLoad")
     if kind == "linedisp":
         return _pick(g_i.linedispl(*pts), "LineDisplacement")
+    if kind == "surfdisp" and is_3d:
+        return _pick(g_i.surfdispl(*pts), "SurfaceDisplacement")
+    if kind == "drain" and not is_3d:
+        return _pick(g_i.drain(*pts), "Drain")
+    if kind == "well":
+        return _pick(g_i.well(*pts), "Well")
     return None
+
+
+def tunnel_points(s):
+    """The corners of a round tunnel's lining, counter-clockwise from its right-hand side."""
+    x, y = float(s["points"][0][0]), float(s["points"][0][1])
+    r, n = float(s["radius"]), max(8, min(72, int(s.get("segments") or 24)))
+    return [(round(x + r * math.cos(2 * math.pi * i / n), 6), round(y + r * math.sin(2 * math.pi * i / n), 6)) for i in range(n)]
+
+
+def _tunnel(g_i, s, name, pts, mats, log, objects):
+    """
+    A round tunnel as a ring of straight plates round a soil polygon: "<id>" is the lining, "<id>/soil" the ground
+    inside, "<id>/contraction" the ground loss. Made of the same commands as any plate, so it needs no tunnel designer.
+    """
+    ident = s.get("id")
+    try:
+        ring = tunnel_points(s)
+        inside = _make(g_i, {"type": "polygon"}, "polygon", ring, False)
+        objects[ident + "/soil"] = inside
+        log.ok("ground inside " + name, inside, ident + "/soil")
+    except Exception as ex:
+        log.fail("tunnel " + name, ex)
+        return
+    mat = mats.get(s.get("material"))
+    plates, losses = [], []
+    for i, a in enumerate(ring):
+        try:
+            plate = _make(g_i, {"type": "plate"}, "plate", [a, ring[(i + 1) % len(ring)]], False)
+            plates.append(plate)
+            if mat is not None:
+                _assign(plate, "Material", mat)
+            line = getattr(plate, "_ppm_line", None)
+            if s.get("interfaces"):
+                g_i.neginterface(line if line is not None else plate)  # counter-clockwise: the right-hand side is outside
+            if s.get("contraction"):
+                losses.append(_pick(_first_command(g_i, ("contraction", "linecontraction"))(line if line is not None else plate), "LineContraction"))
+        except Exception as ex:
+            log.fail("{}: lining part {}".format(name, i + 1), ex)
+    objects[ident] = plates
+    if losses:
+        objects[ident + "/contraction"] = losses
+    log.ok("tunnel " + name, plates, ident)
+
+
+def _first_command(g_i, names):
+    for name in names:
+        command = getattr(g_i, name, None)
+        if command is not None:
+            return command
+    raise ValueError("Plaxis has no command " + " or ".join(names))
+
+
+def _hinge(g_i, s, name, log, objects):
+    """A hinge where two plates meet: Plaxis calls it a connection, between one plate and the other."""
+    pair = [objects.get(p) for p in s.get("plates") or []]
+    if len(pair) != 2 or any(p is None or isinstance(p, list) for p in pair):
+        log.refuse(name, "hinge", "it needs the two plates it joins")
+        return
+    try:
+        made = _pick(g_i.connection(pair[0], pair[1]), "Connection")
+    except Exception as ex:
+        log.fail("hinge " + name, ex)
+        return
+    kind = {"free": "Free", "elastic": "Elastic spring", "elastoplastic": "Elastoplastic spring"}.get(s.get("rotation") or "free", "Free")
+    set_first(made, ["Rotation"], kind, log, name, "rotation")
+    if kind != "Free" and _num(s.get("stiffness")):
+        set_first(made, ["Stiffness"], float(s["stiffness"]), log, name, "stiffness")
+    if kind == "Elastoplastic spring" and _num(s.get("Mp")):
+        set_first(made, ["M_p", "Mp"], float(s["Mp"]), log, name, "Mp")
+    objects[s.get("id")] = made
+    log.ok("hinge " + name, made, s.get("id"))
+
+
+def _multipliers(g_i, model, log):
+    """The time curves of dynamic loads and displacements, by the Modeller's id."""
+    out = {}
+    for m in model.get("multipliers") or []:
+        name = m.get("name") or m.get("id")
+        try:
+            curve = _pick(_first_command(g_i, ("displmultiplier",) if m.get("kind") == "displacement" else ("loadmultiplier",))(), "")
+        except Exception as ex:
+            log.fail("time curve " + name, ex)
+            continue
+        table = m.get("signal") == "table"
+        set_first(curve, ["Signal"], "Table" if table else "Harmonic", log, name, "signal")
+        if table:
+            points = [[float(t), float(v)] for t, v in m.get("data") or []]
+            try:
+                getattr(curve, "Table").set(points)
+            except Exception as first:
+                _stop_if_gone(first)
+                try:
+                    for t, v in points:
+                        curve.Table.add(t, v)
+                except Exception as ex:
+                    log.fail("time curve {}: its {} points".format(name, len(points)), ex)
+            if m.get("kind") == "displacement":
+                set_first(curve, ["DataType"], {"velocity": "Velocities", "acceleration": "Accelerations"}.get(m.get("data_type"), "Displacements"), log, name, "kind of values")
+                if m.get("drift_correction"):
+                    set_first(curve, ["DriftCorrection"], True, log, name, "drift correction")
+        else:
+            for field, names in (("amplitude", ["Amplitude"]), ("frequency", ["Frequency"]), ("phase", ["Phase"])):
+                if _num(m.get(field)):
+                    set_first(curve, names, float(m[field]), log, name, field)
+        out[m.get("id")] = curve
+        log.ok("time curve " + name, curve, m.get("id"))
+    return out
 
 
 def _loads_values(obj, s, log, name, is_3d, phase):
@@ -569,8 +846,9 @@ def _mesh(g_i, model, log, is_3d, objects):
         obj = objects.get(r.get("object"))
         if obj is None or not _num(r.get("factor")):
             continue
-        target = getattr(obj, "_ppm_line", None) or obj
-        set_first(target, ["CoarsenessFactor"], float(r["factor"]), log, r.get("object"), "mesh refinement")
+        for part in obj if isinstance(obj, list) else [obj]:
+            target = getattr(part, "_ppm_line", None) or part
+            set_first(target, ["CoarsenessFactor"], float(r["factor"]), log, r.get("object"), "mesh refinement")
     size = mesh.get("factor") if _num(mesh.get("factor")) else MESH_SIZES.get(mesh.get("coarseness", "Medium"), 0.06)
     try:
         g_i.mesh(float(size))
@@ -584,12 +862,15 @@ def _staged(g_i, design, label):
     out = []
     if design is None:
         return out
+    if isinstance(design, list):
+        return [part for d in design for part in _staged(g_i, d, label)]
     soil = getattr(design, "Soil", None)
     names = [_label(design)]
     if soil is not None:
         names.append(_label(soil))
     for coll in ("Soils", "Plates", "Geogrids", "EmbeddedBeamRows", "EmbeddedBeams", "NodeToNodeAnchors",
-                 "FixedEndAnchors", "LineLoads", "PointLoads", "SurfaceLoads", "Interfaces"):
+                 "FixedEndAnchors", "LineLoads", "PointLoads", "SurfaceLoads", "Interfaces", "Drains", "Wells",
+                 "LineDisplacements", "SurfaceDisplacements", "LineContractions"):
         for obj in _list(lambda c=coll: getattr(g_i, c)):
             n = _label(obj)
             if any(n == k + "_1" or n.startswith(k + "_") for k in names):
@@ -602,6 +883,8 @@ def _set_in_phase(g_i, design, ident, prop, phase, value):
     A value that Plaxis keeps per phase, on the object or, where other objects cut it, on each of its parts. False when
     any of them did not take it.
     """
+    if isinstance(design, list):
+        return bool(design) and all([_set_in_phase(g_i, d, ident, prop, phase, value) for d in design])
     try:
         getattr(design, prop)[phase] = value
         return True
@@ -632,7 +915,143 @@ def _parents_first(phases):
     return out
 
 
-def _phases(g_i, model, log, is_3d, objects):
+def _switch(g_i, what, obj, ident, phase, name, log):
+    """Switches an object on or off in a phase; a cut object through its parts."""
+    for one in obj if isinstance(obj, list) else [obj]:
+        target = getattr(one, "Soil", None) or one
+        try:
+            getattr(g_i, what)(target, phase)
+        except Exception as first:
+            staged = _staged(g_i, one, ident)
+            if not staged:
+                log.fail("{}: {} {}".format(name, what, ident), first)
+                continue
+            for st in staged:
+                try:
+                    getattr(g_i, what)(st, phase)
+                except Exception as ex:
+                    log.fail("{}: {} {}".format(name, what, _label(st)), ex)
+
+
+def _soil_of(obj):
+    return getattr(obj, "Soil", None) or obj
+
+
+def _water_in(g_i, obj, ident, phase, name, w, log):
+    """The water in one soil layer or polygon in a phase: dry, a head of its own, between its neighbours, or a pressure."""
+    word = WATER_IN.get(w.get("mode"))
+    if word is None:
+        log.refuse(name, "water in " + ident, "unknown choice " + str(w.get("mode")))
+        return
+    soil = _soil_of(obj)
+    values = [("Conditions", word)]
+    if w.get("mode") == "head" and _num(w.get("head")):
+        values.append(("RefPos", float(w["head"])))
+    if w.get("mode") == "pressure":
+        values += [(prop, float(w[k])) for k, prop in (("yref", "RefPos"), ("pref", "Pref"), ("pinc", "Pinc")) if _num(w.get(k))]
+    parts = [soil]
+    try:
+        getattr(soil, "WaterConditions").Conditions[phase] = word
+    except Exception as ex:
+        _stop_if_gone(ex)
+        parts = _staged(g_i, obj, ident)
+    try:
+        if not parts:
+            raise ValueError("its soil was not found in this phase")
+        for part in parts:
+            for prop, value in values:
+                getattr(part.WaterConditions, prop)[phase] = value
+    except Exception as ex:
+        log.refuse(name, "water in " + ident, _one_line(ex))
+
+
+def _deform_settings(phase, name, ph, log):
+    """Calculation settings of a phase. Plaxis's own stay where the model gives none."""
+    c = ph.get("settings") or {}
+    d = ph.get("dynamic") or {}
+    deform = getattr(phase, "Deform", None)
+    if c.get("pore_pressures"):
+        set_first(phase, ["PorePresCalcType"], c["pore_pressures"], log, name, "pore pressures")
+    if deform is None:
+        if c or d:
+            log.refuse(name, "calculation settings", "Plaxis has no settings for this phase")
+        return
+    if c.get("loading"):
+        set_first(deform, ["LoadingType"], c["loading"], log, name, "loading")
+    if any(_num(c.get(k)) for k in ("max_steps", "tolerance", "max_load_fraction")) or _num(d.get("steps")):
+        set_first(deform, ["UseDefaultIterationParams"], False, log, name, "own iteration settings")
+    for field, names, kind in (("max_steps", ["MaxSteps"], int), ("tolerance", ["ToleratedError"], float), ("max_load_fraction", ["MaxLoadFractionPerStep"], float)):
+        if _num(c.get(field)):
+            set_first(deform, names, kind(c[field]), log, name, field.replace("_", " "))
+    for field, names in (("updated_mesh", ["UseUpdatedMesh"]), ("ignore_undrained", ["IgnoreUndrainedBehaviour"])):
+        if c.get(field):
+            set_first(deform, names, True, log, name, field.replace("_", " "))
+    if ph.get("calc") == "Dynamic":
+        if _num(d.get("time")):
+            set_first(deform, ["TimeIntervalSeconds"], float(d["time"]), log, name, "duration")
+        if _num(d.get("steps")):
+            set_first(deform, ["TimeStepDetermType"], "Manual", log, name, "time steps")
+            set_first(deform, ["MaxSteps"], int(d["steps"]), log, name, "time steps")
+            if _num(d.get("substeps")):
+                set_first(deform, ["SubSteps"], int(d["substeps"]), log, name, "steps within a step")
+
+
+BOUNDARIES = {"none": "None", "viscous": "Viscous", "free-field": "Free-field", "compliant base": "Compliant base"}
+
+
+def _dynamic(g_i, ph, phase, name, structs, objects, curves, log):
+    """A dynamic phase's edges, and the time curve of each load and displacement that has one."""
+    edges = (ph.get("dynamic") or {}).get("boundaries") or {}
+    for edge, prop in (("xmin", "BoundaryXMin"), ("xmax", "BoundaryXMax"), ("ymin", "BoundaryYMin"), ("ymax", "BoundaryYMax"), ("zmin", "BoundaryZMin")):
+        if edge in edges:
+            try:
+                getattr(g_i.Dynamics, prop)[phase] = BOUNDARIES.get(edges[edge], edges[edge])
+            except Exception as ex:
+                _stop_if_gone(ex)
+                log.refuse(name, "edge " + edge, _one_line(ex))
+    for ident, s in structs.items():
+        if not s.get("multiplier") or not (ph.get("_on") or {}).get(ident):
+            continue
+        curve, obj = curves.get(s["multiplier"]), objects.get(ident)
+        if curve is None or obj is None:
+            log.refuse(name, "{}: time curve".format(ident), "the curve or the object was not made")
+            continue
+        load = s.get("type") in ("lineload", "pointload", "surfaceload")
+        targets = _dynamic_parts(g_i, obj) if load else [obj]
+        if load and not targets:
+            log.refuse(name, "{}: time curve".format(ident), "Plaxis gave no dynamic load for it (dynamics needs PLAXIS Ultimate)")
+            continue
+        for axis in "xyz":
+            v = next((s[k] for k in ("u" + axis, "q" + axis, "f" + axis) if _num(s.get(k))), None)
+            if not v:
+                continue
+            for t in targets:
+                if load:
+                    # The dynamic load is Plaxis's second load on the same line: it has its own values and its own switch.
+                    prop = {"lineload": "q{}_start", "pointload": "F{}", "surfaceload": "sig{}"}[s["type"]].format(axis)
+                    _set_in_phase(g_i, t, ident, prop, phase, float(v))
+                    _switch(g_i, "activate", t, ident, phase, name, log)
+                if not _set_in_phase(g_i, t, ident, "Multiplier" + axis, phase, curve):
+                    log.refuse(name, "{}: time curve in {}".format(ident, axis), "Plaxis did not take it")
+
+
+def _dynamic_parts(g_i, obj):
+    """The dynamic twins of a load: LineLoad_1 has DynLineLoad_1."""
+    wanted, out = "Dyn" + _label(obj), []
+    for coll in ("DynLineLoads", "DynPointLoads", "DynSurfaceLoads"):
+        out += [o for o in _list(lambda c=coll: getattr(g_i, c)) if _label(o) == wanted or _label(o).startswith(wanted + "_")]
+    return out
+
+
+def _on_in(phases):
+    """What is switched on in each phase, following the phases each one starts from."""
+    out = {}
+    for p in _parents_first(phases):
+        out[p.get("id")] = dict(out.get(p.get("parent"), {}), **(p.get("active") or {}))
+    return out
+
+
+def _phases(g_i, model, log, is_3d, objects, mats=None):
     phases = _parents_first(model.get("phases") or [])
     if not phases:
         return
@@ -642,6 +1061,8 @@ def _phases(g_i, model, log, is_3d, objects):
         log.fail("staged construction mode", ex)
         return
     structs = {s.get("id"): s for s in model.get("structures") or []}
+    curves = model.get("_curves") or {}
+    on_in = _on_in(phases)
     made = {}
     for index, ph in enumerate(phases):
         name = ph.get("name") or ph.get("id")
@@ -674,19 +1095,25 @@ def _phases(g_i, model, log, is_3d, objects):
                 # Said, never skipped: a stage that stays as it was calculates something else than what was drawn.
                 log.refuse(name, "{} {}".format(what, ident), "it was not made in Plaxis")
                 continue
-            target = getattr(obj, "Soil", None) or obj
-            try:
-                getattr(g_i, what)(target, phase)
-            except Exception as first:
-                staged = _staged(g_i, obj, ident)
-                if not staged:
-                    log.fail("{}: {} {}".format(name, what, ident), first)
-                    continue
-                for st in staged:
-                    try:
-                        getattr(g_i, what)(st, phase)
-                    except Exception as ex:
-                        log.fail("{}: {} {}".format(name, what, _label(st)), ex)
+            _switch(g_i, what, obj, ident, phase, name, log)
+        for ident, mid in (ph.get("materials") or {}).items():
+            obj, mat = objects.get(ident), (mats or {}).get(mid)
+            if obj is None or mat is None:
+                log.refuse(name, "{} material".format(ident), "the object or the material was not made in Plaxis")
+                continue
+            targets = obj if isinstance(obj, list) else _soil_of(obj)
+            if not _set_in_phase(g_i, targets, ident, "Material", phase, mat):
+                log.refuse(name, "{} material".format(ident), "Plaxis did not take another material in this phase")
+        for ident, percent in (ph.get("contraction") or {}).items():
+            losses = objects.get(ident + "/contraction")
+            if not _num(percent):
+                continue
+            if not losses:
+                log.refuse(name, "{} ground loss".format(ident), "it was not made in Plaxis")
+                continue
+            _switch(g_i, "activate", losses, ident, phase, name, log)
+            if not (_set_in_phase(g_i, losses, ident, "C", phase, float(percent)) or _set_in_phase(g_i, losses, ident, "C_ref", phase, float(percent))):
+                log.refuse(name, "{} ground loss".format(ident), "Plaxis did not take the value for this phase")
         for ident, values in (ph.get("loads") or {}).items():
             obj = objects.get(ident)
             s = structs.get(ident) or {}
@@ -694,7 +1121,9 @@ def _phases(g_i, model, log, is_3d, objects):
                 continue
             fields = {"lineload": {"qx": "qx_start", "qy": "qy_start", "qz": "qz_start"},
                       "pointload": {"fx": "Fx", "fy": "Fy", "fz": "Fz"},
-                      "surfaceload": {"qz": "sigz"}}.get(s.get("type"), {})
+                      "surfaceload": {"qz": "sigz"},
+                      "linedisp": {"ux": "ux_start", "uy": "uy_start"},
+                      "surfdisp": {"ux": "ux", "uy": "uy", "uz": "uz"}}.get(s.get("type"), {})
             for field, value in values.items():
                 prop = fields.get(field)
                 if prop is None or not _num(value):
@@ -716,6 +1145,14 @@ def _phases(g_i, model, log, is_3d, objects):
                 g_i.setglobalwaterlevel(wl, phase)
             except Exception as ex:
                 log.fail(name + ": water level", ex)
+        for ident, w in (ph.get("water_in") or {}).items():
+            if objects.get(ident) is None:
+                log.refuse(name, "water in " + ident, "it was not made in Plaxis")
+            else:
+                _water_in(g_i, objects[ident], ident, phase, name, w or {}, log)
+        _deform_settings(phase, name, ph, log)
+        if calc == "Dynamic":
+            _dynamic(g_i, dict(ph, _on=on_in.get(ph.get("id"))), phase, name, structs, objects, curves, log)
         log.ok("phase " + name, phase, ph.get("id"))
 
 
@@ -882,6 +1319,7 @@ def export(g_i, g_o, model, path, phases_info=None, plaxis_version="", most_node
         entry["embedded"] = _members(g_o, phase, "EmbeddedBeam" if is_3d else "EmbeddedBeamRow",
                                      "EmbeddedBeams" if is_3d else "EmbeddedBeamRows", EMBEDDED_RESULTS, coords, missing, ident)
         entry["anchors"] = _anchors(g_o, phase, missing, ident)
+        _name_members(entry, model)
         phases_out.append(entry)
     pack = {
         "format": "ppr", "version": FORMAT_VERSION, "title": model.get("title") or "Untitled",
@@ -1039,6 +1477,38 @@ def _members(g_o, phase, group, collection, results, coords, missing, ident):
                 row[key] = _round(vals, 3)
         out.append(row)
     return out
+
+
+def _name_members(entry, model):
+    """
+    Says which object of the model each result belongs to: by the name Plaxis gave it when it was built (a cut plate
+    is Plate_1_1, Plate_1_2), else, for a line, by where it lies (a project built or changed by hand).
+    """
+    structs = model.get("structures") or []
+
+    def on(s, x, y):
+        pts = s.get("points") or []
+        if s.get("type") == "tunnel":
+            r = float(s.get("radius") or 0)
+            return abs(math.hypot(x - pts[0][0], y - pts[0][1]) - r) < 0.02 * r + 1e-6
+        if len(pts) < 2:
+            return False
+        (x1, y1), (x2, y2) = pts[0][:2], pts[1][:2]
+        length = math.hypot(x2 - x1, y2 - y1) or 1e-9
+        t = ((x - x1) * (x2 - x1) + (y - y1) * (y2 - y1)) / length ** 2
+        return -0.001 <= t <= 1.001 and abs((x - x1) * (y2 - y1) - (y - y1) * (x2 - x1)) / length < 0.005
+    for group, kinds in (("plates", ("plate", "tunnel")), ("embedded", ("embedded",)), ("anchors", ("anchor", "fixedanchor"))):
+        for row in entry.get(group) or []:
+            name = row.get("name") or ""
+            stem = name
+            while stem and stem not in LAST_NAMES and "_" in stem:
+                stem = stem.rsplit("_", 1)[0]
+            ident = LAST_NAMES.get(stem)
+            if ident is None and row.get("x") and model.get("product") != "3D":
+                hits = [s.get("id") for s in structs if s.get("type") in kinds and all(on(s, x, y) for x, y in zip(row["x"], row["y"]))]
+                ident = hits[0] if len(hits) == 1 else None
+            if ident is not None:
+                row["struct"] = ident
 
 
 def _anchors(g_o, phase, missing, ident):
